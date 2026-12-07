@@ -219,10 +219,8 @@ auto GetTServerTabletsByDrive(bool drive_aware, const CBTabletServerMetadata& fr
   if (drive_aware) {
     for (const auto& path : from_ts_meta.sorted_path_load_by_tablets_count) {
       auto path_list = from_ts_meta.path_to_tablets.find(path);
-      if (path_list == from_ts_meta.path_to_tablets.end()) {
-        LOG(INFO) << "Found uninitialized path: " << path;
-        continue;
-      }
+      // Replaces an unreachable branch: each path in the sorted list is in path_to_tablets.
+      CHECK(path_list != from_ts_meta.path_to_tablets.end()) << "Uninitialized path: " << path;
       all_tablets.emplace_back(path, path_list->second);
     }
   } else {
@@ -292,7 +290,9 @@ Status ClusterLoadBalancer::PopulateReplicationInfo(
   bool has_read_replicas = true;
   if (state_->options_->type == ReplicaType::kLive) {
     state_->placement_.CopyFrom(replication_info.live_replicas());
-  } else if (state_->options_->type == ReplicaType::kReadOnly) {
+  } else {
+    // Replaces an unreachable branch: ReplicaType has two values.
+    CHECK(state_->options_->type == ReplicaType::kReadOnly);
     if (replication_info.read_replicas_size() == 0) {
       // The table has no read replicas configured. Set num_replicas to 0 so that any existing
       // read replicas are detected as over-replicated and removed. This handles the case where
@@ -440,6 +440,8 @@ void ClusterLoadBalancer::TrackTask(const std::shared_ptr<RetryingRpcTask>& task
 //  - Things that are printed multiple times per table per run can be at any level >= 3
 void ClusterLoadBalancer::RunClusterBalancerWithOptions(
     Options* options, const std::vector<TableInfoPtr>& tables, const TabletInfoMap& tablet_map) {
+  // Replaces an unreachable branch: the two callers pass the options of the run.
+  CHECK(options != nullptr);
   if (!IsLoadBalancerEnabled()) {
     YB_LOG_EVERY_N_SECS_OR_VLOG(INFO, 10, 1) << "Cluster balancing is not enabled.";
     return;
@@ -453,12 +455,6 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
   if (!FLAGS_transaction_tables_use_preferred_zones) {
     VLOG(1) << "FLAGS_transaction_tables_use_preferred_zones is not set. "
             << "Transaction tables will not respect leadership affinity.";
-  }
-
-  std::unique_ptr<Options> options_unique_ptr;
-  if (options == nullptr) {
-    options_unique_ptr = std::make_unique<Options>();
-    options = options_unique_ptr.get();
   }
 
   InitTablespaceManager();
@@ -515,13 +511,8 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
 
     ResetTableStatePtr(table_id, options);
 
-    auto populate_ri_status = PopulateReplicationInfo(table, replication_info);
-    if (!populate_ri_status.ok()) {
-      YB_LOG_EVERY_N_SECS_OR_VLOG(WARNING, 10, 2) << "Skipping cluster balancing for table "
-          << table_id << ": as populating replication info failed with error "
-          << StatusToString(populate_ri_status);
-      continue;
-    }
+    // Replaces an unreachable branch: PopulateReplicationInfo has no error return.
+    CHECK_OK(PopulateReplicationInfo(table, replication_info));
 
     InitializeTSDescriptors();
 
@@ -994,10 +985,8 @@ Status ClusterLoadBalancer::AnalyzeTablets(const TableInfoPtr& table) {
     {
       auto tablet_lock = tablet->LockForRead();
 
-      if (!tablet->table()) {
-        // Tablet is orphaned or in preparing state, continue.
-        continue;
-      }
+      // Replaces an unreachable branch: a tablet gets its table when it is created.
+      CHECK(tablet->table());
       tablet_running = tablet_lock->is_running();
       if (tablet_running && !tablet_lock->is_hidden() &&
           tablet_lock->pb.split_tablet_ids_size() > 0) {
@@ -1356,13 +1345,9 @@ Result<bool> ClusterLoadBalancer::GetLoadToMove(
   // and are already breaking the invariance rule, as that means that any further differences in
   // the interval between left and right cannot have load > kMinLoadVarianceToBalance.
   ssize_t last_pos = state_->sorted_load_.size() - 1;
-  for (ssize_t left = 0; left <= last_pos; ++left) {
-    // Loads are sorted ascending, so there is no tserver to move load from once left reaches
-    // last_pos: the scan is exhausted. Return rather than let the outer loop end, which would fall
-    // through to the IllegalState below.
-    if (left == last_pos) {
-      return false;
-    }
+  // Loads are sorted ascending, so there is no tserver to move load from once left reaches
+  // last_pos: the scan is exhausted.
+  for (ssize_t left = 0; left < last_pos; ++left) {
     // Blacklisted tservers cannot receive load.
     if (global_state_->blacklisted_servers_.contains(state_->sorted_load_[left])) {
       continue;
@@ -1442,8 +1427,7 @@ Result<bool> ClusterLoadBalancer::GetLoadToMove(
     }
   }
 
-  // Should never get here.
-  return STATUS(IllegalState, "Cluster balancing algorithm reached illegal state.");
+  return false;
 }
 
 Result<std::optional<TabletId>> ClusterLoadBalancer::GetTabletToMove(
@@ -1506,13 +1490,16 @@ Result<std::optional<TabletId>> ClusterLoadBalancer::GetTabletToMove(
       // placement block then it is simply the C.R.Z of the TS itself.
       const auto& from_ts_block = state_->GetValidPlacement(from_ts);
       const auto& to_ts_block = state_->GetValidPlacement(to_ts);
+      // Replaces an unreachable branch: CanAddTabletToTabletServer accepted to_ts above, so
+      // to_ts has a placement block.
+      CHECK(to_ts_block.has_value());
       bool same_placement = false;
-      if (to_ts_block.has_value() && from_ts_block.has_value()) {
+      if (from_ts_block.has_value()) {
           same_placement = TSDescriptor::generate_placement_id(*from_ts_block) ==
                                   TSDescriptor::generate_placement_id(*to_ts_block);
       }
 
-      if (!state_->placement_.placement_blocks().empty() && !same_placement) {
+      if (!same_placement) {
         continue;
       }
 
@@ -1704,25 +1691,22 @@ Result<std::optional<ClusterLoadBalancer::LeaderMoveDetails>>
                 << move_details.from_ts << " to " << move_details.to_ts;
         const auto& per_tablet_meta = state_->per_tablet_meta_;
         const auto tablet_meta_iter = per_tablet_meta.find(tablet_id);
-        if (PREDICT_TRUE(tablet_meta_iter != per_tablet_meta.end())) {
-          const auto& tablet_meta = tablet_meta_iter->second;
-          const auto& stepdown_failures = tablet_meta.leader_stepdown_failures;
-          const auto stepdown_failure_iter = stepdown_failures.find(low_load_uuid);
-          if (stepdown_failure_iter != stepdown_failures.end()) {
-            const auto time_since_failure = current_time - stepdown_failure_iter->second;
-            if (time_since_failure.ToMilliseconds() < FLAGS_min_leader_stepdown_retry_interval_ms) {
-              LOG(INFO) << "Cannot move tablet " << tablet_id << " leader from TS "
-                        << move_details.from_ts << " to TS " << move_details.to_ts << " yet: "
-                        << "previous attempt with the same intended leader failed only "
-                        << ToString(time_since_failure)
-                        << " ago (less " << "than " << FLAGS_min_leader_stepdown_retry_interval_ms
-                        << "ms).";
-            }
-            continue;
+        // Replaces an unreachable branch: each tablet in a leaders set is in per_tablet_meta_.
+        CHECK(tablet_meta_iter != per_tablet_meta.end()) << "Tablet " << tablet_id;
+        const auto& tablet_meta = tablet_meta_iter->second;
+        const auto& stepdown_failures = tablet_meta.leader_stepdown_failures;
+        const auto stepdown_failure_iter = stepdown_failures.find(low_load_uuid);
+        if (stepdown_failure_iter != stepdown_failures.end()) {
+          const auto time_since_failure = current_time - stepdown_failure_iter->second;
+          if (time_since_failure.ToMilliseconds() < FLAGS_min_leader_stepdown_retry_interval_ms) {
+            LOG(INFO) << "Cannot move tablet " << tablet_id << " leader from TS "
+                      << move_details.from_ts << " to TS " << move_details.to_ts << " yet: "
+                      << "previous attempt with the same intended leader failed only "
+                      << ToString(time_since_failure)
+                      << " ago (less " << "than " << FLAGS_min_leader_stepdown_retry_interval_ms
+                      << "ms).";
           }
-        } else {
-          LOG(WARNING) << "Did not find cluster balancer metadata for tablet "
-                       << move_details.tablet_id;
+          continue;
         }
 
         if (!is_global_balancing_move) {
@@ -1808,21 +1792,19 @@ Result<bool> ClusterLoadBalancer::HandleRemoveIfWrongPlacement(
     }
     // If no blacklisted server could be chosen, try the wrong placement ones.
     if (target_uuid.empty()) {
-      if (!tablet_meta.wrong_placement_tablet_servers.empty()) {
-        target_uuid = *tablet_meta.wrong_placement_tablet_servers.begin();
-        VLOG(3) << "TS " << target_uuid << " is in wrong placement, removing it now";
-      }
+      // Replaces an unreachable branch: a tablet in tablets_wrong_placement_ has a replica on a
+      // blacklisted tserver or on a tserver in a wrong placement.
+      CHECK(!tablet_meta.wrong_placement_tablet_servers.empty()) << "Tablet " << tablet_id;
+      target_uuid = *tablet_meta.wrong_placement_tablet_servers.begin();
+      VLOG(3) << "TS " << target_uuid << " is in wrong placement, removing it now";
     }
-    // If we found a tablet server, choose it.
-    if (!target_uuid.empty()) {
-      *out_tablet_id = tablet_id;
-      *out_from_ts = std::move(target_uuid);
-      VLOG(3) << "Wrongly placed replica " << *out_from_ts << " needs to be removed";
-      // Force leader stepdown if we have wrong placements or blacklisted servers.
-      RETURN_NOT_OK(RemoveReplica(tablet_id, *out_from_ts,
-          "Tserver is blacklisted or incompatible placement info for tablet"));
-      return true;
-    }
+    *out_tablet_id = tablet_id;
+    *out_from_ts = std::move(target_uuid);
+    VLOG(3) << "Wrongly placed replica " << *out_from_ts << " needs to be removed";
+    // Force leader stepdown if we have wrong placements or blacklisted servers.
+    RETURN_NOT_OK(RemoveReplica(tablet_id, *out_from_ts,
+        "Tserver is blacklisted or incompatible placement info for tablet"));
+    return true;
   }
   return false;
 }
@@ -1932,10 +1914,8 @@ Status ClusterLoadBalancer::RemoveReplica(
   LOG(INFO) << Format(
       "Removing replica of tablet $0 from $1. Reason: $2", tablet_id, ts_uuid, reason);
   auto tablet_opt = GetTabletInfo(tablet_id);
-  if (!tablet_opt.has_value()) {
-    return STATUS_FORMAT(
-        NotFound, "Couldn't find tablet $0 to remove from ts $1", tablet_id, ts_uuid);
-  }
+  // Replaces an unreachable branch: the callers skip a tablet that is not in the tablet map.
+  CHECK(tablet_opt.has_value()) << "Tablet " << tablet_id;
   // If the replica is also the leader, first step it down and then remove.
   if (state_->per_tablet_meta_[tablet_id].leader_uuid == ts_uuid) {
     // Select a preferred leader based on leader affinity before stepping down.
@@ -2122,10 +2102,8 @@ bool ClusterLoadBalancer::SkipLoadBalancing(const TableInfo& table) const {
     VLOG(3) << "Skipping system table " << table.id() << " for cluster balancing";
     return true;
   }
-  if (table.IsSecondaryTable()) {
-    VLOG(2) << "Skipping colocated user table " << table.id() << " for cluster balancing";
-    return true;
-  }
+  // Replaces an unreachable branch: the table list of a run holds only primary tables.
+  CHECK(!table.IsSecondaryTable()) << "Table " << table.id();
   if (l->started_deleting()) {
     VLOG(2) << "Skipping deleting / deleted table " << table.id() << " for cluster balancing";
     return true;
@@ -2191,16 +2169,16 @@ void ClusterLoadBalancer::GetPendingTasks(const TableInfoPtr& table,
       output_map = add_replica_tasks;
     } else if (task->type() == server::MonitoredTaskType::kRemoveServer) {
       output_map = remove_replica_tasks;
-    } else if (task->type() == server::MonitoredTaskType::kTryStepDown) {
+    } else {
+      // Replaces an unreachable branch: the balancer starts only these four task types.
+      CHECK(task->type() == server::MonitoredTaskType::kTryStepDown);
       // Store new_leader_uuid instead of change_config_ts_uuid.
       auto raft_task = static_cast<AsyncTryStepDown*>(task.get());
       (*stepdown_leader_tasks)[raft_task->tablet_id()] = raft_task->new_leader_uuid();
       continue;
     }
-    if (output_map) {
-      auto raft_task = static_cast<CommonInfoForRaftTask*>(task.get());
-      (*output_map)[raft_task->tablet_id()] = raft_task->change_config_ts_uuid();
-    }
+    auto raft_task = static_cast<CommonInfoForRaftTask*>(task.get());
+    (*output_map)[raft_task->tablet_id()] = raft_task->change_config_ts_uuid();
   }
 }
 
@@ -2303,10 +2281,12 @@ Result<bool> ClusterLoadBalancer::HandleTierMigrations(
         continue;
       }
       const auto ts_meta_it = state_->per_ts_meta_.find(ts_uuid);
-      if (ts_meta_it == state_->per_ts_meta_.end() || !ts_meta_it->second.descriptor) {
+      if (ts_meta_it == state_->per_ts_meta_.end()) {
         continue;
       }
       const auto& ts_desc = ts_meta_it->second.descriptor;
+      // Replaces an unreachable branch: each entry of per_ts_meta_ has a descriptor.
+      CHECK(ts_desc) << "TS " << ts_uuid;
 
       if (cap_full) {
         continue;
@@ -2325,11 +2305,14 @@ Result<bool> ClusterLoadBalancer::HandleTierMigrations(
       }
       // A replica this or an earlier run decided to remove is deleted soon: do not rewrite its
       // SSTs first. The source of a move that is so far only an add is not known here.
-      const auto pending_removal_it = pending_removals.find(tablet_id);
-      if (tablet_meta.removal_pending_tablet_servers.count(ts_uuid) ||
-          (pending_removal_it != pending_removals.end() && pending_removal_it->second == ts_uuid)) {
+      if (tablet_meta.removal_pending_tablet_servers.count(ts_uuid)) {
         continue;
       }
+      // Replaces an unreachable branch: the analysis puts the tserver of a pending remove task
+      // into removal_pending_tablet_servers.
+      const auto pending_removal_it = pending_removals.find(tablet_id);
+      CHECK(pending_removal_it == pending_removals.end() || pending_removal_it->second != ts_uuid)
+          << "Tablet " << tablet_id << ", TS " << ts_uuid;
 
       // Checked before the target: remote bootstrap carries the source's target to a node that
       // may have no disk on it, where the replica runs on its home disk and still reports the

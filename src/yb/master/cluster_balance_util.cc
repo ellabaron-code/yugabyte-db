@@ -55,8 +55,7 @@ Result<bool> IsReplicaConsensusReady(
     case tablet::SHUTDOWN:
       return false;
     case tablet::UNKNOWN: FALLTHROUGH_INTENDED;
-    case tablet::RUNNING: FALLTHROUGH_INTENDED;
-    default:
+    case tablet::RUNNING:
       break;
   }
   VLOG(3) << "Replica " << replica.ToString() << " has " << RaftGroupStatePB_Name(replica.state)
@@ -121,9 +120,8 @@ int GlobalLoadState::GetGlobalLeaderLoad(const TabletServerId& ts_uuid) const {
 
 uint64_t GlobalLoadState::GetEstimatedDiskUsedBytes(const TabletServerId& ts_uuid) const {
   const auto it = per_ts_global_meta_.find(ts_uuid);
-  if (it == per_ts_global_meta_.end()) {
-    return 0;
-  }
+  // Replaces an unreachable branch: the callers pass a tserver that is in per_ts_global_meta_.
+  CHECK(it != per_ts_global_meta_.end()) << "TS " << ts_uuid;
   return it->second.disk_used_bytes + it->second.starting_tablets_size;
 }
 
@@ -237,8 +235,8 @@ size_t PerTableLoadState::GetTabletDriveLoad(
       return tablets.size();
     }
   }
-  LOG(DFATAL) << "Did not find tablet " << tablet_id << " on tserver " << ts_uuid;
-  return 0;
+  // Replaces an unreachable return of 0: a running replica is in path_to_tablets.
+  FATAL_ERROR(Format("Did not find tablet $0 on tserver $1", tablet_id, ts_uuid));
 }
 
 size_t PerTableLoadState::GetLeaderLoad(const TabletServerId& ts_uuid) const {
@@ -386,111 +384,96 @@ Status PerTableLoadState::UpdateTablet(TabletInfo *tablet) {
     }
   }
 
-  // If no placement information, we will have already set the over and under replication flags.
-  // For under-replication, we cannot use any placement_id, so we just leave the set empty and
-  // use that as a marker that we are in this situation.
-  //
-  // For over-replication, we just add all the ts_uuids as candidates.
-  if (placement_.placement_blocks().empty()) {
-    VLOG(3) << "Tablet " << tablet->tablet_id() << " does not have custom placement";
-    if (tablet_meta.is_over_replicated) {
-      for (auto& replica_entry : *replica_map) {
-        if (ShouldSkipReplica(replica_entry.second)) {
-          continue;
-        }
-        VLOG(3) << "Adding " << replica_entry.first << " to over-replicated servers list";
-        tablet_meta.over_replicated_tablet_servers.insert(replica_entry.first);
+  // Replaces an unreachable branch: PopulateReplicationInfo gives a placement without blocks a
+  // wildcard block.
+  CHECK(!placement_.placement_blocks().empty());
+  // If we do have placement information, figure out how the load is distributed based on
+  // placement blocks, for this tablet.
+  std::unordered_map<
+      CloudInfoPB, vector<std::pair<TabletServerId, const TabletReplica*>>, cloud_hash,
+      cloud_equal_to>
+      placement_to_replicas;
+  std::unordered_map<CloudInfoPB, int, cloud_hash, cloud_equal_to> placement_to_min_replicas;
+  // Preset the min_replicas, so we know if we're missing replicas somewhere as well.
+  for (const auto& pb : placement_.placement_blocks()) {
+    // Default empty vector.
+    placement_to_replicas[pb.cloud_info()];
+    placement_to_min_replicas[pb.cloud_info()] = pb.min_num_replicas();
+  }
+  // Now actually fill the structures with matching TSs.
+  for (const auto& [ts_uuid, replica] : *replica_map) {
+    if (ShouldSkipReplica(replica)) {
+      continue;
+    }
+
+    const auto& ci = GetValidPlacement(ts_uuid);
+    if (ci.has_value()) {
+      placement_to_replicas[*ci].emplace_back(ts_uuid, &replica);
+    } else {
+      // If placement does not match, we likely changed the config or the schema and this
+      // tablet should no longer live on this tablet server.
+      VLOG(3) << "Replica " << ts_uuid << " is in wrong placement";
+      tablet_meta.wrong_placement_tablet_servers.insert(ts_uuid);
+      // The lists also hold a tablet server that has a replica of the table.
+      if (ts_outside_placement_.erase(ts_uuid)) {
+        AddToSortedLists(ts_uuid);
       }
     }
-  } else {
-    // If we do have placement information, figure out how the load is distributed based on
-    // placement blocks, for this tablet.
-    std::unordered_map<
-        CloudInfoPB, vector<std::pair<TabletServerId, const TabletReplica*>>, cloud_hash,
-        cloud_equal_to>
-        placement_to_replicas;
-    std::unordered_map<CloudInfoPB, int, cloud_hash, cloud_equal_to> placement_to_min_replicas;
-    // Preset the min_replicas, so we know if we're missing replicas somewhere as well.
-    for (const auto& pb : placement_.placement_blocks()) {
-      // Default empty vector.
-      placement_to_replicas[pb.cloud_info()];
-      placement_to_min_replicas[pb.cloud_info()] = pb.min_num_replicas();
+  }
+
+  for (const auto& [cloud_info, replicas] : placement_to_replicas) {
+    tablet_meta.placement_replica_counts[cloud_info] = replicas.size();
+  }
+
+  if (VLOG_IS_ON(3)) {
+    std::stringstream out;
+    out << "Dumping placement to replica map for tablet " << tablet_id;
+    for (const auto& [cloud_info, replicas] : placement_to_replicas) {
+      out << cloud_info.ShortDebugString() << ": {";
+      for (const auto& [_, replica] : replicas) {
+        out << "  " << replica->ToString();
+      }
+      out << "}";
     }
-    // Now actually fill the structures with matching TSs.
-    for (const auto& [ts_uuid, replica] : *replica_map) {
-      if (ShouldSkipReplica(replica)) {
+    out << "Dumping placement to min replica map for tablet " << tablet_id;
+    for (const auto& p_to_minr : placement_to_min_replicas) {
+      out << p_to_minr.first.ShortDebugString() << ": " << p_to_minr.second;
+    }
+    VLOG(3) << out.str();
+  }
+
+  // Loop over the data and populate missing replica and maximum-violation information.
+  for (const auto& [cloud_info, replicas] : placement_to_replicas) {
+    const size_t min_num_replicas = placement_to_min_replicas[cloud_info];
+    if (min_num_replicas > replicas.size()) {
+      VLOG(3) << "Placement " << cloud_info.ShortDebugString() << " is under-replicated by"
+              << " " << min_num_replicas - replicas.size() << " count";
+      // Placements that are under-replicated should be handled ASAP.
+      tablet_meta.under_replicated_placements.insert(cloud_info);
+    } else if (const size_t max_num_replicas = PlacementBlockMaxReplicas(cloud_info);
+               replicas.size() > max_num_replicas) {
+      VLOG(3) << "Placement " << cloud_info.ShortDebugString() << " exceeds its maximum by "
+              << replicas.size() - max_num_replicas << " replicas";
+      tablet_meta.over_max_placements.insert(cloud_info);
+    }
+  }
+
+  // If this tablet is over-replicated, choose the removal candidates. If any placement exceeds
+  // its maximum, only its replicas are candidates, so the remove fixes the maximum violation.
+  // Otherwise, consider all the placements that have more than the minimum number of replicas
+  // (as that means there is at least one of them we can remove, and still respect the minimum).
+  if (tablet_meta.is_over_replicated) {
+    for (const auto& [cloud_info, replicas] : placement_to_replicas) {
+      const bool is_candidate = tablet_meta.has_over_max_placements()
+          ? tablet_meta.over_max_placements.contains(cloud_info)
+          : replicas.size() > implicit_cast<size_t>(placement_to_min_replicas[cloud_info]);
+      if (!is_candidate) {
         continue;
       }
-
-      const auto& ci = GetValidPlacement(ts_uuid);
-      if (ci.has_value()) {
-        placement_to_replicas[*ci].emplace_back(ts_uuid, &replica);
-      } else {
-        // If placement does not match, we likely changed the config or the schema and this
-        // tablet should no longer live on this tablet server.
-        VLOG(3) << "Replica " << ts_uuid << " is in wrong placement";
-        tablet_meta.wrong_placement_tablet_servers.insert(ts_uuid);
-        // The lists also hold a tablet server that has a replica of the table.
-        if (ts_outside_placement_.erase(ts_uuid)) {
-          AddToSortedLists(ts_uuid);
-        }
-      }
-    }
-
-    for (const auto& [cloud_info, replicas] : placement_to_replicas) {
-      tablet_meta.placement_replica_counts[cloud_info] = replicas.size();
-    }
-
-    if (VLOG_IS_ON(3)) {
-      std::stringstream out;
-      out << "Dumping placement to replica map for tablet " << tablet_id;
-      for (const auto& [cloud_info, replicas] : placement_to_replicas) {
-        out << cloud_info.ShortDebugString() << ": {";
-        for (const auto& [_, replica] : replicas) {
-          out << "  " << replica->ToString();
-        }
-        out << "}";
-      }
-      out << "Dumping placement to min replica map for tablet " << tablet_id;
-      for (const auto& p_to_minr : placement_to_min_replicas) {
-        out << p_to_minr.first.ShortDebugString() << ": " << p_to_minr.second;
-      }
-      VLOG(3) << out.str();
-    }
-
-    // Loop over the data and populate missing replica and maximum-violation information.
-    for (const auto& [cloud_info, replicas] : placement_to_replicas) {
-      const size_t min_num_replicas = placement_to_min_replicas[cloud_info];
-      if (min_num_replicas > replicas.size()) {
-        VLOG(3) << "Placement " << cloud_info.ShortDebugString() << " is under-replicated by"
-                << " " << min_num_replicas - replicas.size() << " count";
-        // Placements that are under-replicated should be handled ASAP.
-        tablet_meta.under_replicated_placements.insert(cloud_info);
-      } else if (const size_t max_num_replicas = PlacementBlockMaxReplicas(cloud_info);
-                 replicas.size() > max_num_replicas) {
-        VLOG(3) << "Placement " << cloud_info.ShortDebugString() << " exceeds its maximum by "
-                << replicas.size() - max_num_replicas << " replicas";
-        tablet_meta.over_max_placements.insert(cloud_info);
-      }
-    }
-
-    // If this tablet is over-replicated, choose the removal candidates. If any placement exceeds
-    // its maximum, only its replicas are candidates, so the remove fixes the maximum violation.
-    // Otherwise, consider all the placements that have more than the minimum number of replicas
-    // (as that means there is at least one of them we can remove, and still respect the minimum).
-    if (tablet_meta.is_over_replicated) {
-      for (const auto& [cloud_info, replicas] : placement_to_replicas) {
-        const bool is_candidate = tablet_meta.has_over_max_placements()
-            ? tablet_meta.over_max_placements.contains(cloud_info)
-            : replicas.size() > implicit_cast<size_t>(placement_to_min_replicas[cloud_info]);
-        if (!is_candidate) {
-          continue;
-        }
-        VLOG(3) << "Placement " << cloud_info.ShortDebugString()
-                << " is a removal candidate for over-replicated tablet";
-        for (const auto& [ts_uuid, _] : replicas) {
-          tablet_meta.over_replicated_tablet_servers.insert(ts_uuid);
-        }
+      VLOG(3) << "Placement " << cloud_info.ShortDebugString()
+              << " is a removal candidate for over-replicated tablet";
+      for (const auto& [ts_uuid, _] : replicas) {
+        tablet_meta.over_replicated_tablet_servers.insert(ts_uuid);
       }
     }
   }
@@ -664,7 +647,7 @@ Result<bool> PerTableLoadState::CanAddTabletToTabletServer(
 
   // If we ask to use placement information, check against it.
   const auto& to_placement = GetValidPlacement(to_ts);
-  if (placement_.placement_blocks_size() > 0 && !to_placement.has_value()) {
+  if (!to_placement.has_value()) {
     YB_LOG_EVERY_N_SECS_OR_VLOG(INFO, 30, 4) << "tablet server " << to_ts << " has placement info "
         << "incompatible with tablet " << tablet_id << ". Not allowing it to host this tablet.";
     return false;
@@ -685,24 +668,22 @@ Result<bool> PerTableLoadState::CanAddTabletToTabletServer(
     }
   }
 
-  if (to_placement) {
-    const auto& tablet_meta = per_tablet_meta_.at(tablet_id);
-    auto projected_count =
-        FindWithDefault(tablet_meta.placement_replica_counts, *to_placement, 0uz);
-    // The source is only removed once the add makes the tablet over-replicated, which an
-    // under-replicated tablet never reaches.
-    if (!from_ts.empty() && !tablet_meta.is_under_replicated) {
-      const auto& from_placement = GetValidPlacement(from_ts);
-      if (from_placement && cloud_equal_to()(*from_placement, *to_placement)) {
-        DCHECK_GT(projected_count, 0);
-        --projected_count;
-      }
+  const auto& tablet_meta = per_tablet_meta_.at(tablet_id);
+  auto projected_count =
+      FindWithDefault(tablet_meta.placement_replica_counts, *to_placement, 0uz);
+  // The source is only removed once the add makes the tablet over-replicated, which an
+  // under-replicated tablet never reaches.
+  if (!from_ts.empty() && !tablet_meta.is_under_replicated) {
+    const auto& from_placement = GetValidPlacement(from_ts);
+    if (from_placement && cloud_equal_to()(*from_placement, *to_placement)) {
+      DCHECK_GT(projected_count, 0);
+      --projected_count;
     }
-    if (projected_count >= PlacementBlockMaxReplicas(*to_placement)) {
-      VLOG(4) << "Placement " << to_placement->ShortDebugString()
-              << " is at its maximum for tablet " << tablet_id;
-      return false;
-    }
+  }
+  if (projected_count >= PlacementBlockMaxReplicas(*to_placement)) {
+    VLOG(4) << "Placement " << to_placement->ShortDebugString()
+            << " is at its maximum for tablet " << tablet_id;
+    return false;
   }
 
   auto& ts_global_meta = global_state_->per_ts_global_meta_.at(to_ts);
@@ -716,7 +697,6 @@ Result<bool> PerTableLoadState::CanAddTabletToTabletServer(
   // If this tablet server already has enough starting tablets to satisfy the desired parallelism
   // and enough pending data to keep it busy until the next cluster balancer run, do not add more
   // starting tablets.
-  auto& tablet_meta = per_tablet_meta_.at(tablet_id);
   if (ts_global_meta.starting_tablets_count >= options_->kMinInboundRemoteBootstrapsPerTs &&
       tablet_meta.GetSizeOrDefault() + ts_global_meta.starting_tablets_size >
           options_->kMaxInboundBytesPerTs) {
@@ -773,34 +753,27 @@ bool PerTableLoadState::IsStorageTierEnforced(const std::optional<CloudInfoPB>& 
   if (!FLAGS_enable_tiered_storage || tier.empty()) {
     return false;
   }
-  const bool by_block = !placement_.placement_blocks().empty();
-  if (by_block) {
-    if (!to_block) {
-      return false;  // Outside every block: CanAddTabletToTabletServer refuses it anyway.
-    }
-    auto it = storage_tier_enforced_by_block_.find(*to_block);
-    if (it != storage_tier_enforced_by_block_.end()) {
-      return it->second;
-    }
-  } else if (storage_tier_enforced_.has_value()) {
-    return *storage_tier_enforced_;
+  // Replaces unreachable branches: the placement has at least one block, and the caller,
+  // CanAddTabletToTabletServer, refuses a tserver outside every block first.
+  CHECK(to_block.has_value());
+  auto it = storage_tier_enforced_by_block_.find(*to_block);
+  if (it != storage_tier_enforced_by_block_.end()) {
+    return it->second;
   }
   bool enforced = false;
   for (const auto& [ts_uuid, ts_meta] : per_ts_meta_) {
-    if (!ts_meta.descriptor || global_state_->blacklisted_servers_.count(ts_uuid) ||
+    // Replaces an unreachable branch: each entry of per_ts_meta_ has a descriptor.
+    CHECK(ts_meta.descriptor) << "TS " << ts_uuid;
+    if (global_state_->blacklisted_servers_.count(ts_uuid) ||
         !IsTsInRunPlacement(ts_meta.descriptor) ||
-        (by_block && !ts_meta.descriptor->MatchesCloudInfo(*to_block)) ||
+        !ts_meta.descriptor->MatchesCloudInfo(*to_block) ||
         !ts_meta.descriptor->HasStorageTier(tier)) {
       continue;
     }
     enforced = true;
     break;
   }
-  if (by_block) {
-    storage_tier_enforced_by_block_[*to_block] = enforced;
-  } else {
-    storage_tier_enforced_ = enforced;
-  }
+  storage_tier_enforced_by_block_[*to_block] = enforced;
   return enforced;
 }
 
@@ -811,23 +784,18 @@ const std::optional<CloudInfoPB>& PerTableLoadState::GetValidPlacement(
   if (!inserted) {
     return valid_placement;
   }
-  if (!placement_.placement_blocks().empty()) {
-    for (const auto& pb : placement_.placement_blocks()) {
-      if (per_ts_meta_[ts_uuid].descriptor->MatchesCloudInfo(pb.cloud_info())) {
-        VLOG(4) << "Found matching placement for ts " << ts_uuid
-                << ", placement: " << pb.cloud_info().ShortDebugString();
-        valid_placement = pb.cloud_info();
-        return valid_placement;
-      }
+  // Replaces an unreachable branch: PopulateReplicationInfo gives a placement without blocks a
+  // wildcard block.
+  CHECK(!placement_.placement_blocks().empty());
+  for (const auto& pb : placement_.placement_blocks()) {
+    if (per_ts_meta_[ts_uuid].descriptor->MatchesCloudInfo(pb.cloud_info())) {
+      VLOG(4) << "Found matching placement for ts " << ts_uuid
+              << ", placement: " << pb.cloud_info().ShortDebugString();
+      valid_placement = pb.cloud_info();
+      return valid_placement;
     }
-    VLOG(4) << "Found no matching placement for ts " << ts_uuid;
-    return valid_placement;
   }
-  // Return the cloudInfoPB of TS if no placement policy is specified
-  VLOG(4) << "No placement policy is specified so returning default cloud info of ts"
-          << " uuid: " << ts_uuid << ", info: "
-          << per_ts_meta_[ts_uuid].descriptor->GetCloudInfo().ShortDebugString();
-  valid_placement = per_ts_meta_[ts_uuid].descriptor->GetCloudInfo();
+  VLOG(4) << "Found no matching placement for ts " << ts_uuid;
   return valid_placement;
 }
 
@@ -873,7 +841,10 @@ Result<bool> PerTableLoadState::CanSelectWrongPlacementReplicaToMove(
               "PerTableLoadState::CanSelectWrongPlacementReplicaToMove:TargetAccepted");
           const auto& ci_from_ts = GetValidPlacement(from_uuid);
           const auto& ci_to_ts = GetValidPlacement(to_uuid);
-          if (ci_to_ts.has_value() && ci_from_ts.has_value() &&
+          // Replaces an unreachable branch: a tserver without a placement block is in
+          // wrong_placement_tablet_servers, and such a source takes the other path above.
+          CHECK(ci_from_ts.has_value()) << "TS " << from_uuid;
+          if (ci_to_ts.has_value() &&
               TSDescriptor::generate_placement_id(*ci_from_ts) ==
                   TSDescriptor::generate_placement_id(*ci_to_ts)) {
             found_match = true;
@@ -1036,10 +1007,8 @@ Status PerTableLoadState::MoveLeader(const TabletId& tablet_id,
 
   SCHECK_NE(&per_tablet_meta_[tablet_id].leader_uuid, &from_ts, InvalidArgument,
       "from_ts should not be a reference to the leader_uuid in per_tablet_meta_");
-  if (per_tablet_meta_[tablet_id].leader_uuid != from_ts) {
-    return STATUS_FORMAT(IllegalState, "Tablet $0 has leader $1, but $2 expected.",
-                          tablet_id, per_tablet_meta_[tablet_id].leader_uuid, from_ts);
-  }
+  // Replaces an unreachable branch: each caller takes from_ts from the leader of the tablet.
+  CHECK_EQ(per_tablet_meta_[tablet_id].leader_uuid, from_ts) << "Tablet " << tablet_id;
   per_tablet_meta_[tablet_id].leader_uuid = to_ts;
   RETURN_NOT_OK(RemoveLeaderTablet(tablet_id, from_ts));
   if (!to_ts.empty()) {
@@ -1111,10 +1080,10 @@ void PerTableLoadState::SortDriveLeaderLoad() {
 int PerTableLoadState::AdjustLeaderBalanceThreshold(int zone_set_size) {
   int adjusted_leader_balance_threshold = leader_balance_threshold_;
   if (adjusted_leader_balance_threshold != 0) {
-    int min_threshold = zone_set_size <= 0
-                            ? 0
-                            : static_cast<int>(std::ceil(
-                                  static_cast<double>(per_tablet_meta_.size()) / zone_set_size));
+    // Replaces an unreachable branch: the caller returns earlier when the set is empty.
+    CHECK_GT(zone_set_size, 0);
+    int min_threshold = static_cast<int>(
+        std::ceil(static_cast<double>(per_tablet_meta_.size()) / zone_set_size));
     if (adjusted_leader_balance_threshold < min_threshold) {
       LOG(WARNING) << Format(
           "leader_balance_threshold flag is set to $0 but is too low for the current "
@@ -1128,9 +1097,8 @@ int PerTableLoadState::AdjustLeaderBalanceThreshold(int zone_set_size) {
 
 void PerTableLoadState::MarkAsSplitParent(const TabletId& tablet_id) {
   auto& tablet_meta = per_tablet_meta_[tablet_id];
-  if (tablet_meta.is_split_parent) {
-    return;
-  }
+  // Replaces an unreachable branch: the analysis marks each split parent once.
+  CHECK(!tablet_meta.is_split_parent) << "Tablet " << tablet_id;
   tablet_meta.is_split_parent = true;
   ++num_split_parents_;
   for (auto& [ts_uuid, ts_meta] : per_ts_meta_) {
@@ -1138,9 +1106,9 @@ void PerTableLoadState::MarkAsSplitParent(const TabletId& tablet_id) {
         !ts_meta.starting_tablets.contains(tablet_id)) {
       continue;
     }
-    if (ts_meta.split_parent_tablets.insert(tablet_id).second) {
-      ++global_state_->per_ts_global_meta_[ts_uuid].split_parents_count;
-    }
+    // Replaces an unreachable branch: see the check above.
+    CHECK(ts_meta.split_parent_tablets.insert(tablet_id).second) << "Tablet " << tablet_id;
+    ++global_state_->per_ts_global_meta_[ts_uuid].split_parents_count;
   }
 }
 
@@ -1157,12 +1125,12 @@ Status PerTableLoadState::AddRunningTablet(const TabletId& tablet_id,
   // Set::Insert returns a pair where the second value is whether or not an item was inserted.
   auto& meta_ts = per_ts_meta_.at(ts_uuid);
   auto ret = meta_ts.running_tablets.insert(tablet_id);
-  if (ret.second) {
-    VLOG(3) << "Adding running tablet " << tablet_id << " to " << ts_uuid;
-    ++global_state_->per_ts_global_meta_[ts_uuid].running_tablets_count;
-    ++total_running_;
-    ++per_tablet_meta_[tablet_id].running;
-  }
+  // Replaces an unreachable branch: the analysis adds each running replica once.
+  CHECK(ret.second) << "Tablet " << tablet_id << ", TS " << ts_uuid;
+  VLOG(3) << "Adding running tablet " << tablet_id << " to " << ts_uuid;
+  ++global_state_->per_ts_global_meta_[ts_uuid].running_tablets_count;
+  ++total_running_;
+  ++per_tablet_meta_[tablet_id].running;
   meta_ts.path_to_tablets[path].insert(tablet_id);
   return Status::OK();
 }
@@ -1213,8 +1181,11 @@ Status PerTableLoadState::AddStartingTablet(
     ++total_starting_;
     ++global_state_->total_starting_tablets_;
     ++per_tablet_meta_[tablet_id].starting;
-    if (per_tablet_meta_[tablet_id].is_split_parent &&
-        per_ts_meta_.at(ts_uuid).split_parent_tablets.insert(tablet_id).second) {
+    if (per_tablet_meta_[tablet_id].is_split_parent) {
+      // Replaces an unreachable branch: a tserver with a new starting replica of a split parent
+      // had no replica of it when the parent was marked.
+      CHECK(per_ts_meta_.at(ts_uuid).split_parent_tablets.insert(tablet_id).second)
+          << "Tablet " << tablet_id << ", TS " << ts_uuid;
       ++global_state_->per_ts_global_meta_[ts_uuid].split_parents_count;
     }
     // If we are initializing, tablets_missing_replicas_ is not initialized yet, but
