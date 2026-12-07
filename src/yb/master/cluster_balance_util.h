@@ -653,7 +653,10 @@ class PerTableLoadState {
   // Total number of tablet replicas being started across the cluster.
   int total_starting_ = 0;
 
-  // Set of ts_uuid sorted ascending by load. This is the actual raw data of TS load.
+  // The tablet servers that the placement of the table allows, and those outside it that have a
+  // replica of a running tablet of the table, sorted ascending by load. Not all live tablet
+  // servers: one outside the placement that has only a pending add, or only replicas of tablets
+  // that are not running, is not here.
   std::vector<TabletServerId> sorted_load_;
 
   // Set of tablet ids that have been determined to have missing replicas. This can mean they are
@@ -687,6 +690,7 @@ class PerTableLoadState {
   const int leader_balance_threshold_ = 0;
 
   // Table server ids that are eligible for leader placement.
+  // Holds only tablet servers that are in sorted_load_.
   // The outer list is sorted by descending priority (value 1 is highest priority).
   // The inner list servers are sorted by ascending leader load.
   // Blacklisted servers are considered to have least priority and maximum load.

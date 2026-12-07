@@ -584,7 +584,7 @@ void PerTableLoadState::UpdateTabletServer(std::shared_ptr<TSDescriptor> ts_desc
 }
 
 void PerTableLoadState::AddToSortedLists(const TabletServerId& ts_uuid) {
-  const auto& ts_desc = per_ts_meta_[ts_uuid].descriptor;
+  const auto& ts_desc = per_ts_meta_.at(ts_uuid).descriptor;
   // Set as blacklisted if it matches.
   bool is_blacklisted = (global_state_->blacklisted_servers_.count(ts_uuid) != 0);
   bool is_leader_blacklisted = (global_state_->leader_blacklisted_servers_.count(ts_uuid) != 0);
@@ -749,6 +749,9 @@ Result<bool> PerTableLoadState::CanAddTabletToTabletServer(
 }
 
 void PerTableLoadState::CachePlacementBlockMaxReplicas() {
+  // The sorted lists are built from ts_valid_placement_, so the placement is set before them.
+  DCHECK(sorted_load_.empty());
+  DCHECK(ts_outside_placement_.empty());
   placement_block_max_replicas_.clear();
   ts_valid_placement_.clear();
   for (const auto& pb : placement_.placement_blocks()) {
