@@ -638,8 +638,7 @@ class PerTableLoadState {
   // track of the placement block policies between cluster and table level.
   PlacementInfoPB placement_;
 
-  // Caches for IsStorageTierEnforced: the whole placement when it has no blocks, else per block.
-  std::optional<bool> storage_tier_enforced_;
+  // Cache for IsStorageTierEnforced, per block.
   std::unordered_map<CloudInfoPB, bool, cloud_hash, cloud_equal_to> storage_tier_enforced_by_block_;
 
   // Effective maximum replicas per placement block of placement_, see
