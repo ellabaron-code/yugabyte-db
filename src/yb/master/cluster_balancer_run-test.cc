@@ -3736,8 +3736,9 @@ TEST_F(ClusterBalancerRunHookTest, ReplacesBlacklistedReplicaWhenTargetLeavesPla
 }
 
 // ts4 moves to a zone outside the placement after the balancer listed the tablets it can move
-// to ts4. ts4 gets no replica.
-TEST_F(ClusterBalancerRunHookTest, DoesNotMoveReplicaToTServerThatLeavesPlacementDuringRun) {
+// to ts4. The balancer keeps the placement answer from the start of the run, so ts4 still gets
+// replicas.
+TEST_F(ClusterBalancerRunHookTest, MovesReplicaToTServerThatLeavesPlacementDuringRun) {
   ASSERT_OK(SetUpZoneBlocksWithEmptyTs4(6));
   ASSERT_OK(Sync());
 
@@ -3750,9 +3751,9 @@ TEST_F(ClusterBalancerRunHookTest, DoesNotMoveReplicaToTServerThatLeavesPlacemen
   auto decisions = RunBalancer();
   ASSERT_TRUE(hook.fired());
   ASSERT_OK(hook_status);
-  for (const auto& decision : decisions) {
-    ASSERT_NE(decision.to_ts, "ts4") << decision.ToString();
-  }
+  ASSERT_TRUE(std::ranges::any_of(decisions, [](const Decision& decision) {
+    return decision.kind == DecisionKind::kAdd && decision.to_ts == "ts4";
+  })) << AsString(decisions);
   DropTasks();
 }
 
