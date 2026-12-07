@@ -839,11 +839,13 @@ class ClusterBalancerRunTest : public MasterTestBase {
   void MovesReplicaOffBlacklistedTServerToAnotherZone();
   void MovesReplicaOutOfZoneOutsideThePlacement();
   void ZoneAboveItsMaximumStaysWithoutTarget();
+  void ZoneAboveItsMaximumSkipsTServerOutsideThePlacement();
   void MovesReplicaOutOfZoneAboveItsMaximumToFreeTServer();
   void AddsReplicaWhenZoneAboveItsMaximumHasOnlyStartingReplicas();
   void MovesReplicaOffBlacklistedTServerOutsideThePlacement();
   void KeepsReplicasWhenZoneMinimumsAreAboveReplicationFactor();
   void DoesNotAddToTServerOutsideThePlacement();
+  void DoesNotAddMissingReplicaToTServerOutsideThePlacement();
   void BalancesWithVerboseLogsAndBlacklists();
   void DoesNotMoveLeaderToPreferredTServerWithoutReplica();
   void AddsReplicaWhenOnlyRunningReplicaIsOutsideThePlacement();
@@ -997,11 +999,13 @@ TEST_F(ClusterBalancerRunTest, ZonePlacementWithFourTServers) {
   RUN_BLOCK(MovesReplicaOffBlacklistedTServerToAnotherZone);
   RUN_BLOCK(MovesReplicaOutOfZoneOutsideThePlacement);
   RUN_BLOCK(ZoneAboveItsMaximumStaysWithoutTarget);
+  RUN_BLOCK(ZoneAboveItsMaximumSkipsTServerOutsideThePlacement);
   RUN_BLOCK(MovesReplicaOutOfZoneAboveItsMaximumToFreeTServer);
   RUN_BLOCK(AddsReplicaWhenZoneAboveItsMaximumHasOnlyStartingReplicas);
   RUN_BLOCK(MovesReplicaOffBlacklistedTServerOutsideThePlacement);
   RUN_BLOCK(KeepsReplicasWhenZoneMinimumsAreAboveReplicationFactor);
   RUN_BLOCK(DoesNotAddToTServerOutsideThePlacement);
+  RUN_BLOCK(DoesNotAddMissingReplicaToTServerOutsideThePlacement);
   RUN_BLOCK(BalancesWithVerboseLogsAndBlacklists);
   RUN_BLOCK(DoesNotMoveLeaderToPreferredTServerWithoutReplica);
 }
@@ -1919,6 +1923,26 @@ void ClusterBalancerRunTest::DoesNotAddToTServerOutsideThePlacement() {
   ASSERT_TRUE(RunBalancer().empty());
 }
 
+// The second tablet has two replicas of three. ts3 has the lowest load and a replica of the
+// first tablet, but its zone is not in the placement, so it does not get the missing replica.
+void ClusterBalancerRunTest::DoesNotAddMissingReplicaToTServerOutsideThePlacement() {
+  ASSERT_OK(AddTServer("ts1", "z1"));
+  ASSERT_OK(AddTServer("ts2", "z2"));
+  ASSERT_OK(AddTServer("ts3", "z9"));
+  auto tablet_ids = ASSERT_RESULT(CreateTestTable("test_table", 2));
+  Place(tablet_ids[0], {"ts1", "ts2", "ts3"}, "ts1");
+  Place(tablet_ids[1], {"ts1", "ts2"}, "ts2");
+  ASSERT_OK(Sync());
+  ASSERT_OK(ChangeClusterConfig([](SysClusterConfigEntryPB* config) {
+    auto& live_replicas = *config->mutable_replication_info()->mutable_live_replicas();
+    live_replicas.set_num_replicas(3);
+    AddBlock(&live_replicas, "z1", 1 /* min_replicas */);
+    AddBlock(&live_replicas, "z2", 1 /* min_replicas */);
+  }));
+  auto decisions = RunBalancer();
+  ASSERT_TRUE(decisions.empty()) << AsString(decisions);
+}
+
 // ts4 did not finish the delete of its old replica of one tablet, so it gets no new replica of it.
 void ClusterBalancerRunTest::DoesNotAddTabletThatTServerStillDeletes() {
   auto tablet_ids = ASSERT_RESULT(SetUpThreeTServers({"ts1", "ts2", "ts3", "ts1"}));
@@ -2212,6 +2236,28 @@ void ClusterBalancerRunTest::ZoneAboveItsMaximumStaysWithoutTarget() {
     AddBlock(&live_replicas, "z2", 1 /* min_replicas */);
   }));
   ASSERT_TRUE(RunBalancer().empty());
+}
+
+// As above, but ts4 has a replica of the second tablet, so the balancer has it in its list of
+// tservers. ts4 still does not get the replica of the first tablet, and ts3 cannot take the
+// replica of ts4: z1 has its maximum of the second tablet.
+void ClusterBalancerRunTest::ZoneAboveItsMaximumSkipsTServerOutsideThePlacement() {
+  ASSERT_OK(AddTServer("ts1", "z1"));
+  ASSERT_OK(AddTServer("ts2", "z2"));
+  ASSERT_OK(AddTServer("ts3", "z1"));
+  ASSERT_OK(AddTServer("ts4", "z9"));
+  auto tablet_ids = ASSERT_RESULT(CreateTestTable("test_table", 2));
+  Place(tablet_ids[0], {"ts1", "ts2", "ts3"}, "ts2");
+  Place(tablet_ids[1], {"ts1", "ts2", "ts4"}, "ts1");
+  ASSERT_OK(Sync());
+  ASSERT_OK(ChangeClusterConfig([](SysClusterConfigEntryPB* config) {
+    auto& live_replicas = *config->mutable_replication_info()->mutable_live_replicas();
+    live_replicas.set_num_replicas(3);
+    AddBlock(&live_replicas, "z1", 1 /* min_replicas */, 1 /* max_replicas */);
+    AddBlock(&live_replicas, "z2", 1 /* min_replicas */);
+  }));
+  auto decisions = RunBalancer();
+  ASSERT_TRUE(decisions.empty()) << AsString(decisions);
 }
 
 // The tablet has four voters, and the one on ts4 still bootstraps. No replica is removed.
