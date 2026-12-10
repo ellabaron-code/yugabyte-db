@@ -3587,14 +3587,18 @@ void ClusterBalancerRunTest::KeepsReplicasWhenZoneMinimumsAreAboveReplicationFac
   auto tablet_ids = ASSERT_RESULT(CreateTestTable("test_table", 1));
   Place(tablet_ids[0], {"ts1", "ts2", "ts3", "ts4"}, "ts1");
   {
-    auto lock = tables_[0]->LockForWrite();
-    auto& live_replicas =
-        *lock.mutable_data()->pb.mutable_replication_info()->mutable_live_replicas();
+    AlterTableRequestPB req;
+    AlterTableResponsePB resp;
+    req.mutable_table()->set_table_id(tables_[0]->id());
+    auto& live_replicas = *req.mutable_replication_info()->mutable_live_replicas();
     live_replicas.set_num_replicas(3);
     AddBlock(&live_replicas, "z1", 2 /* min_replicas */);
     AddBlock(&live_replicas, "z2", 2 /* min_replicas */);
-    lock.Commit();
+    ASSERT_OK(proxy_ddl_->AlterTable(req, &resp, ResetAndGetController()));
+    ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
   }
+  // AlterTable starts one task for each tablet; the test has no tablet server to answer it.
+  DropTasks();
   ASSERT_OK(Sync());
   auto decisions = RunBalancer();
   ASSERT_TRUE(decisions.empty()) << AsString(decisions);
