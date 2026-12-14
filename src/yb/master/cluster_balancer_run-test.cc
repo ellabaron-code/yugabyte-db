@@ -18,6 +18,7 @@
 #include <atomic>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -33,7 +34,11 @@
 #include "yb/common/schema_pbutil.h"
 #include "yb/common/wire_protocol.h"
 
+#include "yb/consensus/consensus.pb.h"
+#include "yb/consensus/consensus.service.h"
 #include "yb/consensus/metadata.pb.h"
+
+#include "yb/dockv/partition.h"
 
 #include "yb/gutil/casts.h"
 
@@ -43,24 +48,38 @@
 #include "yb/master/cluster_balance.h"
 #include "yb/master/master-test_base.h"
 #include "yb/master/master.h"
+#include "yb/master/master_admin.pb.h"
+#include "yb/master/master_backup.proxy.h"
 #include "yb/master/master_cluster_client.h"
 #include "yb/master/master_ddl.proxy.h"
 #include "yb/master/master_heartbeat.proxy.h"
 #include "yb/master/mini_master.h"
 #include "yb/master/ts_descriptor.h"
 #include "yb/master/ts_manager.h"
+#include "yb/master/ysql_tablespace_manager.h"
+
+#include "yb/rpc/lightweight_message.h"
+#include "yb/rpc/messenger.h"
+#include "yb/rpc/service_if.h"
+#include "yb/rpc/service_pool.h"
+#include "yb/rpc/yb_rpc.h"
 
 #include "yb/server/monitored_task.h"
 
 #include "yb/tablet/tablet_types.pb.h"
 
+#include "yb/tserver/tserver_admin.pb.h"
+#include "yb/tserver/tserver_admin.service.h"
 #include "yb/tserver/tserver_types.pb.h"
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/enums.h"
+#include "yb/util/flags.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
+#include "yb/util/metrics.h"
 #include "yb/util/monotime.h"
+#include "yb/util/net/sockaddr.h"
 #include "yb/util/result.h"
 #include "yb/util/status_format.h"
 #include "yb/util/sync_point.h"
@@ -92,6 +111,7 @@ DECLARE_int32(load_balancer_max_over_replicated_tablets);
 DECLARE_int32(load_balancer_min_inbound_remote_bootstraps_per_tserver);
 DECLARE_int32(load_balancer_num_idle_runs);
 DECLARE_int32(min_leader_stepdown_retry_interval_ms);
+DECLARE_int32(replication_factor);
 DECLARE_uint32(xcluster_guarded_lease_duration_ms);
 DECLARE_int32(TEST_load_balancer_wait_after_count_pending_tasks_ms);
 DECLARE_int32(TEST_load_balancer_wait_ms);
@@ -99,6 +119,8 @@ DECLARE_int32(tserver_unresponsive_timeout_ms);
 DECLARE_int64(remote_bootstrap_rate_limit_bytes_per_sec);
 DECLARE_string(TEST_load_balancer_skip_table_id);
 DECLARE_uint32(load_balancer_min_free_disk_space_pct);
+
+METRIC_DECLARE_entity(server);
 
 namespace yb::master {
 
@@ -155,6 +177,142 @@ struct SimTServer {
   // Sent as the metrics of one data drive when disk_total is not 0.
   uint64_t disk_used = 0;
   uint64_t disk_total = 0;
+  // Tablets of which the tserver still has a replica from an old config.
+  std::set<TabletId> old_replicas;
+};
+
+// Answers the master's DeleteTablet RPCs for the tservers of the test. The other RPCs of the
+// master fail, as they do when no tserver listens, except the ones of LeaderStepDownService.
+class DeleteTabletService : public rpc::ServiceIf {
+ public:
+  void FillEndpoints(const rpc::RpcServicePtr& service, rpc::RpcEndpointMap* map) override {
+    map->emplace(method_.serialized_body(), std::make_pair(service, size_t(0)));
+  }
+
+  void Handle(rpc::InboundCallPtr incoming) override {
+    tserver::DeleteTabletRequestPB req;
+    auto param = incoming->serialized_request();
+    if (!req.ParseFromArray(param.data(), narrow_cast<int>(param.size()))) {
+      incoming->RespondFailure(
+          rpc::ErrorStatusPB::ERROR_INVALID_REQUEST,
+          STATUS(InvalidArgument, "Cannot parse the DeleteTablet request"));
+      return;
+    }
+    bool answers;
+    {
+      std::lock_guard lock(mutex_);
+      answers = !silent_tservers_.contains(req.dest_uuid());
+    }
+    if (!answers) {
+      incoming->RespondFailure(
+          rpc::ErrorStatusPB::ERROR_APPLICATION,
+          STATUS(ServiceUnavailable, "The tserver does not answer"));
+      return;
+    }
+    tserver::DeleteTabletResponsePB resp;
+    down_cast<rpc::YBInboundCall*>(incoming.get())->RespondSuccess(
+        rpc::AnyMessageConstPtr(&resp));
+  }
+
+  std::string service_name() const override {
+    return tserver::TabletServerAdminServiceIf::static_service_name();
+  }
+
+  std::string metric_name() const override {
+    return tserver::TabletServerAdminServiceIf::static_service_name();
+  }
+
+  // A tserver that does not answer keeps its pending tablet deletes in the master.
+  void SetAnswers(const TabletServerId& ts_uuid, bool answers) {
+    std::lock_guard lock(mutex_);
+    if (answers) {
+      silent_tservers_.erase(ts_uuid);
+    } else {
+      silent_tservers_.insert(ts_uuid);
+    }
+  }
+
+ private:
+  const rpc::RemoteMethod method_{
+      tserver::TabletServerAdminServiceIf::static_service_name(), "DeleteTablet"};
+  std::mutex mutex_;
+  std::set<TabletServerId> silent_tservers_ GUARDED_BY(mutex_);
+};
+
+// Answers the master's LeaderStepDown RPCs for the tservers of the test. A step down that
+// SetFailure names fails as on a real tserver whose intended leader lost an election. Every other
+// step down fails as it does when no tserver listens.
+class LeaderStepDownService : public rpc::ServiceIf {
+ public:
+  void FillEndpoints(const rpc::RpcServicePtr& service, rpc::RpcEndpointMap* map) override {
+    map->emplace(method_.serialized_body(), std::make_pair(service, size_t(0)));
+  }
+
+  void Handle(rpc::InboundCallPtr incoming) override {
+    consensus::LeaderStepDownRequestPB req;
+    auto param = incoming->serialized_request();
+    if (!req.ParseFromArray(param.data(), narrow_cast<int>(param.size()))) {
+      incoming->RespondFailure(
+          rpc::ErrorStatusPB::ERROR_INVALID_REQUEST,
+          STATUS(InvalidArgument, "Cannot parse the LeaderStepDown request"));
+      return;
+    }
+    std::optional<MonoDelta> time_since_election_failure;
+    {
+      std::lock_guard lock(mutex_);
+      auto it = failures_.find({req.tablet_id(), req.new_leader_uuid()});
+      if (it != failures_.end()) {
+        time_since_election_failure = it->second;
+      }
+    }
+    if (!time_since_election_failure) {
+      incoming->RespondFailure(
+          rpc::ErrorStatusPB::ERROR_NO_SUCH_SERVICE,
+          STATUS_FORMAT(ServiceUnavailable, "Service $0 not registered", service_name()));
+      return;
+    }
+    consensus::LeaderStepDownResponsePB resp;
+    resp.mutable_error()->set_code(tserver::TabletServerErrorPB::LEADER_NOT_READY_TO_STEP_DOWN);
+    resp.set_time_since_election_failure_ms(time_since_election_failure->ToMilliseconds());
+    StatusToPB(
+        STATUS(IllegalState, "Suggested peer lost an election recently"),
+        resp.mutable_error()->mutable_status());
+    down_cast<rpc::YBInboundCall*>(incoming.get())->RespondSuccess(
+        rpc::AnyMessageConstPtr(&resp));
+  }
+
+  std::string service_name() const override {
+    return consensus::ConsensusServiceIf::static_service_name();
+  }
+
+  std::string metric_name() const override {
+    return consensus::ConsensusServiceIf::static_service_name();
+  }
+
+  // From now on a step down of `tablet_id` in favor of `new_leader` fails: `new_leader` lost an
+  // election `time_since_election_failure` ago.
+  void SetFailure(
+      const TabletId& tablet_id, const TabletServerId& new_leader,
+      MonoDelta time_since_election_failure) {
+    std::lock_guard lock(mutex_);
+    failures_[{tablet_id, new_leader}] = time_since_election_failure;
+  }
+
+  void ClearFailures() {
+    std::lock_guard lock(mutex_);
+    failures_.clear();
+  }
+
+  bool Fails(const TabletId& tablet_id, const TabletServerId& new_leader) {
+    std::lock_guard lock(mutex_);
+    return failures_.contains({tablet_id, new_leader});
+  }
+
+ private:
+  const rpc::RemoteMethod method_{
+      consensus::ConsensusServiceIf::static_service_name(), "LeaderStepDown"};
+  std::mutex mutex_;
+  std::map<std::pair<TabletId, TabletServerId>, MonoDelta> failures_ GUARDED_BY(mutex_);
 };
 
 } // namespace
@@ -170,7 +328,51 @@ class ClusterBalancerRunTest : public MasterTestBase {
     initial_cluster_config_ = config;
   }
 
+  void TearDown() override {
+    MasterTestBase::TearDown();
+    if (ts_messenger_) {
+      ts_messenger_->UnregisterAllServices();
+      ts_service_pool_->Shutdown();
+      ts_consensus_service_pool_->Shutdown();
+      ts_messenger_->Shutdown();
+    }
+  }
+
   CatalogManager& catalog_manager() { return mini_master_->catalog_manager_impl(); }
+
+  // Opens the RPC port of a new tserver and returns its address.
+  Result<HostPortPB> ListenForTServer() {
+    if (!ts_messenger_) {
+      rpc::MessengerBuilder builder("test_tservers");
+      builder.set_metric_entity(
+          METRIC_ENTITY_server.Instantiate(&ts_metric_registry_, "test_tservers"));
+      ts_messenger_ = VERIFY_RESULT(builder.Build());
+      delete_tablet_service_ = std::make_shared<DeleteTabletService>();
+      ts_service_pool_ = make_scoped_refptr<rpc::ServicePool>(
+          1000 /* max_tasks */,
+          [this](rpc::ThreadPoolTag) { return ts_messenger_->ThreadPoolPtr(); },
+          &ts_messenger_->scheduler(), delete_tablet_service_, ts_messenger_->metric_entity());
+      RETURN_NOT_OK(ts_messenger_->RegisterService(
+          delete_tablet_service_->service_name(), ts_service_pool_));
+      leader_step_down_service_ = std::make_shared<LeaderStepDownService>();
+      ts_consensus_service_pool_ = make_scoped_refptr<rpc::ServicePool>(
+          1000 /* max_tasks */,
+          [this](rpc::ThreadPoolTag) { return ts_messenger_->ThreadPoolPtr(); },
+          &ts_messenger_->scheduler(), leader_step_down_service_,
+          ts_messenger_->metric_entity());
+      RETURN_NOT_OK(ts_messenger_->RegisterService(
+          leader_step_down_service_->service_name(), ts_consensus_service_pool_));
+    }
+    Endpoint bound_endpoint;
+    RETURN_NOT_OK(ts_messenger_->ListenAddress(
+        rpc::CreateConnectionContextFactory<rpc::YBInboundConnectionContext>(),
+        Endpoint(boost::asio::ip::address_v4::loopback(), 0), &bound_endpoint));
+    if (!ts_acceptor_started_) {
+      RETURN_NOT_OK(ts_messenger_->StartAcceptor());
+      ts_acceptor_started_ = true;
+    }
+    return MakeHostPortPB("127.0.0.1", bound_endpoint.port());
+  }
 
   // Registers a tserver that hosts no tablets. A tserver that an earlier block of the case added
   // registers again when its zone, placement uuid or storage tiers change.
@@ -181,7 +383,7 @@ class ClusterBalancerRunTest : public MasterTestBase {
     auto& ts = it->second;
     if (is_new) {
       ts.uuid = uuid;
-      ts.addr = MakeHostPortPB("127.0.0.1", 20000 + narrow_cast<uint32_t>(tservers_.size()));
+      ts.addr = VERIFY_RESULT(ListenForTServer());
     } else if (ts.cloud_info.placement_zone() != zone || ts.placement_uuid != placement_uuid ||
                ts.storage_tiers != storage_tiers) {
       ts.registered = false;
@@ -223,7 +425,7 @@ class ClusterBalancerRunTest : public MasterTestBase {
       auto& registration = *req.mutable_registration();
       *registration.mutable_common()->add_private_rpc_addresses() = ts->addr;
       *registration.mutable_common()->add_http_addresses() =
-          MakeHostPortPB("127.0.0.1", ts->addr.port() + 10000);
+          MakeHostPortPB("127.0.0.1", ts->addr.port() - 10000);
       *registration.mutable_common()->mutable_cloud_info() = ts->cloud_info;
       if (!ts->placement_uuid.empty()) {
         registration.mutable_common()->set_placement_uuid(ts->placement_uuid);
@@ -296,6 +498,16 @@ class ClusterBalancerRunTest : public MasterTestBase {
         *peer.mutable_cloud_info() = peer_ts.cloud_info;
       }
     }
+    for (const auto& tablet_id : ts->old_replicas) {
+      const auto& tablet = tablets_.at(tablet_id);
+      auto& reported = *report.add_updated_tablets();
+      reported.set_tablet_id(tablet_id);
+      reported.set_state(tablet::RUNNING);
+      reported.set_tablet_data_state(tablet::TABLET_DATA_READY);
+      auto& cstate = *reported.mutable_committed_consensus_state();
+      cstate.set_current_term(tablet.term);
+      cstate.mutable_config()->set_committed_op_index(tablet.op_index - 1);
+    }
     req.set_num_live_tablets(report.updated_tablets_size());
     req.set_leader_count(num_leaders);
 
@@ -314,28 +526,45 @@ class ClusterBalancerRunTest : public MasterTestBase {
         RETURN_NOT_OK(SendHeartbeat(&ts));
       }
     }
-    // No tserver answers the master's DeleteTablet RPCs, so finish these deletes here.
-    for (const auto& ts_desc : mini_master_->master()->ts_manager()->GetAllDescriptors()) {
-      for (const auto& tablet_id : ts_desc->TabletsPendingDeletion()) {
-        ts_desc->ClearPendingTabletDelete(tablet_id);
-      }
-    }
-    return Status::OK();
+    return WaitForTabletDeletes();
+  }
+
+  // Waits until the tservers answered all DeleteTablet RPCs of the master.
+  Status WaitForTabletDeletes() {
+    return WaitFor(
+        [this]() -> Result<bool> {
+          for (const auto& ts_desc : mini_master_->master()->ts_manager()->GetAllDescriptors()) {
+            if (ts_desc->HasTabletDeletePending()) {
+              return false;
+            }
+          }
+          return true;
+        },
+        MonoDelta::FromSeconds(30), "The tservers finished the tablet deletes");
   }
 
   // Creates a table and returns its tablet ids in partition order. The tablets have no replicas
   // in the model yet; call Place for each of them, then Sync.
   Result<std::vector<TabletId>> CreateTestTable(
       const std::string& name, int num_tablets,
-      const ReplicationInfoPB* replication_info = nullptr) {
+      const ReplicationInfoPB* replication_info = nullptr,
+      const NamespaceId& ysql_namespace_id = "") {
     CreateTableRequestPB req;
     CreateTableResponsePB resp;
     // The table of an earlier block of the case can still have the name.
     req.set_name(Format("$0_$1", name, ++num_created_tables_));
-    req.mutable_namespace_()->set_name(default_namespace_name);
     SchemaToPB(
         Schema({ColumnSchema("key", DataType::INT32, ColumnKind::HASH)}), req.mutable_schema());
-    req.mutable_partition_schema()->set_hash_schema(PartitionSchemaPB::MULTI_COLUMN_HASH_SCHEMA);
+    if (ysql_namespace_id.empty()) {
+      req.mutable_namespace_()->set_name(default_namespace_name);
+      req.mutable_partition_schema()->set_hash_schema(
+          PartitionSchemaPB::MULTI_COLUMN_HASH_SCHEMA);
+    } else {
+      req.set_table_type(TableType::PGSQL_TABLE_TYPE);
+      req.mutable_namespace_()->set_id(ysql_namespace_id);
+      req.mutable_partition_schema()->set_hash_schema(PartitionSchemaPB::PGSQL_HASH_SCHEMA);
+      req.mutable_schema()->set_deprecated_pgschema_name("public");
+    }
     req.mutable_schema()->mutable_table_properties()->set_num_tablets(num_tablets);
     if (replication_info) {
       *req.mutable_replication_info() = *replication_info;
@@ -384,6 +613,70 @@ class ClusterBalancerRunTest : public MasterTestBase {
     tablet.leader = leader;
     ++tablet.op_index;
     ++tablet.term;
+  }
+
+  // Splits the tablet in the master and returns its children. A child runs after the test places
+  // its replicas and the tservers report them.
+  Result<std::vector<TabletId>> SplitTablet(const TabletId& parent_id) {
+    auto parent = VERIFY_RESULT(catalog_manager().GetTabletInfo(parent_id));
+    uint32_t hash_start = 0;
+    uint32_t hash_end = 65536;
+    {
+      auto lock = parent->LockForRead();
+      const auto& partition = lock->pb.partition();
+      if (!partition.partition_key_start().empty()) {
+        hash_start = dockv::PartitionSchema::DecodeMultiColumnHashValue(
+            partition.partition_key_start());
+      }
+      if (!partition.partition_key_end().empty()) {
+        hash_end = dockv::PartitionSchema::DecodeMultiColumnHashValue(
+            partition.partition_key_end());
+      }
+    }
+    RETURN_NOT_OK(catalog_manager().TEST_SplitTablet(
+        parent, static_cast<uint16_t>((hash_start + hash_end) / 2)));
+    auto lock = parent->LockForRead();
+    std::vector<TabletId> child_ids(
+        lock->pb.split_tablet_ids().begin(), lock->pb.split_tablet_ids().end());
+    const auto& parent_tablet = tablets_.at(parent_id);
+    for (const auto& child_id : child_ids) {
+      auto& child = tablets_[child_id];
+      child.term = parent_tablet.term;
+      child.op_index = parent_tablet.op_index;
+    }
+    return child_ids;
+  }
+
+  // With a snapshot schedule the master hides a tablet that it deletes.
+  Result<std::string> CreateSnapshotSchedule() {
+    rpc::ProxyCache proxy_cache(client_messenger_.get());
+    MasterBackupProxy proxy(&proxy_cache, mini_master_->bound_rpc_addr());
+    CreateSnapshotScheduleRequestPB req;
+    CreateSnapshotScheduleResponsePB resp;
+    auto& options = *req.mutable_options();
+    options.set_interval_sec(3600);
+    options.set_retention_duration_sec(7200);
+    auto& ns = *options.mutable_filter()->mutable_tables()->add_tables()->mutable_namespace_();
+    ns.set_name(default_namespace_name);
+    ns.set_database_type(YQL_DATABASE_CQL);
+    RETURN_NOT_OK(proxy.CreateSnapshotSchedule(req, &resp, ResetAndGetController()));
+    if (resp.has_error()) {
+      return StatusFromPB(resp.error().status());
+    }
+    return resp.snapshot_schedule_id();
+  }
+
+  Status DeleteSnapshotSchedule(const std::string& schedule_id) {
+    rpc::ProxyCache proxy_cache(client_messenger_.get());
+    MasterBackupProxy proxy(&proxy_cache, mini_master_->bound_rpc_addr());
+    DeleteSnapshotScheduleRequestPB req;
+    DeleteSnapshotScheduleResponsePB resp;
+    req.set_snapshot_schedule_id(schedule_id);
+    RETURN_NOT_OK(proxy.DeleteSnapshotSchedule(req, &resp, ResetAndGetController()));
+    if (resp.has_error()) {
+      return StatusFromPB(resp.error().status());
+    }
+    return Status::OK();
   }
 
   // Runs the balancer once and returns the tasks it started in this run.
@@ -477,12 +770,50 @@ class ClusterBalancerRunTest : public MasterTestBase {
     return "";
   }
 
+  // Waits until the step downs that the tservers answer with a failure have ended.
+  Status WaitForFailedStepDowns() {
+    return WaitFor(
+        [this]() -> Result<bool> {
+          for (const auto& table : tables_) {
+            for (const auto& task : table->GetTasks()) {
+              if (task->type() != server::MonitoredTaskType::kTryStepDown) {
+                continue;
+              }
+              auto* step_down = static_cast<AsyncTryStepDown*>(task.get());
+              if (leader_step_down_service_->Fails(
+                      step_down->tablet_id(), step_down->new_leader_uuid())) {
+                return false;
+              }
+            }
+          }
+          return true;
+        },
+        MonoDelta::FromSeconds(30), "The failed step downs ended");
+  }
+
   void DropTasks() {
     seen_tasks_.clear();
     for (const auto& table : tables_) {
       table->AbortTasks();
       table->WaitTasksCompletion();
     }
+  }
+
+  // Restarts the master. It becomes the leader again and loads the sys catalog. The tservers
+  // register again and send full reports.
+  Status RestartMaster() {
+    DropTasks();
+    RETURN_NOT_OK(mini_master_->Restart(true /* wait_until_catalog_manager_is_leader */));
+    for (auto& table : tables_) {
+      const auto table_id = table->id();
+      table = catalog_manager().GetTableInfo(table_id);
+      SCHECK(table != nullptr, NotFound, Format("Table $0 not found", table_id));
+    }
+    for (auto& [_, ts] : tservers_) {
+      ts.registered = false;
+      ts.report_seqno = 0;
+    }
+    return Sync();
   }
 
   // Prepares the cluster for the next block of a case: no tables, no tasks, the first cluster
@@ -502,7 +833,7 @@ class ClusterBalancerRunTest : public MasterTestBase {
       ASSERT_OK(proxy_ddl_->DeleteTable(req, &resp, ResetAndGetController()));
       ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
     }
-    // No tserver answers the master's DeleteTablet RPCs.
+    ASSERT_OK(WaitForTabletDeletes());
     DropTasks();
     tables_.clear();
     tablets_.clear();
@@ -527,6 +858,10 @@ class ClusterBalancerRunTest : public MasterTestBase {
     google::SetVLOGLevel("cluster_balance", 0);
     google::SetVLOGLevel("cluster_balance_util", 0);
     ASSERT_OK(Sync());
+    // FlagSaver puts the value back without the flag callback.
+    ASSERT_OK(SET_FLAG(load_balancer_drive_aware, FLAGS_load_balancer_drive_aware));
+    ASSERT_OK(SET_FLAG(
+        transaction_tables_use_preferred_zones, FLAGS_transaction_tables_use_preferred_zones));
     // A run without tables removes the tier migration records of the block before.
     catalog_manager().cluster_balancer()->RunClusterBalancer(
         catalog_manager().GetLeaderEpochInternal());
@@ -590,6 +925,27 @@ class ClusterBalancerRunTest : public MasterTestBase {
     cloud_info.set_placement_region("r");
     cloud_info.set_placement_zone(zone);
     return cloud_info;
+  }
+
+  // Gives the master tablespace information: `table_id` is in a tablespace whose placement has
+  // one replica in each of `zones`.
+  void SetTablespacePlacement(const TableId& table_id, const std::vector<std::string>& zones) {
+    const TablespaceId tablespace_id = "test_tablespace";
+    ReplicationInfoPB replication_info;
+    auto& live_replicas = *replication_info.mutable_live_replicas();
+    live_replicas.set_num_replicas(narrow_cast<int>(zones.size()));
+    for (const auto& zone : zones) {
+      AddBlock(&live_replicas, zone, 1 /* min_replicas */);
+    }
+    // The master uses tablespaces only when there are more than the two default ones.
+    auto tablespace_map = std::make_shared<TablespaceIdToReplicationInfoMap>();
+    (*tablespace_map)["pg_default"] = std::nullopt;
+    (*tablespace_map)["pg_global"] = std::nullopt;
+    (*tablespace_map)[tablespace_id] = replication_info;
+    auto table_map = std::make_shared<TableToTablespaceIdMap>();
+    (*table_map)[table_id] = tablespace_id;
+    catalog_manager().TEST_SetTablespaceManager(
+        std::make_shared<YsqlTablespaceManager>(tablespace_map, table_map));
   }
 
   // Adds a placement block for a zone. max_replicas 0 means no maximum.
@@ -743,20 +1099,50 @@ class ClusterBalancerRunTest : public MasterTestBase {
     ASSERT_OK(SendHeartbeat(&tservers_.at(low_ts)));
     tablets_.at(tablet_ids[0]).leader = high_ts;
     for (const auto& tablet_id : {tablet_ids[1], tablet_ids[2]}) {
-      auto tablet = ASSERT_RESULT(catalog_manager().GetTabletInfo(tablet_id));
-      tablet->RegisterLeaderStepDownFailure(low_ts, MonoDelta::FromMilliseconds(1));
+      leader_step_down_service_->SetFailure(tablet_id, low_ts, MonoDelta::FromMilliseconds(1));
     }
     const Decision expected{DecisionKind::kStepDown, tablet_ids[0], high_ts, low_ts};
-    for (const auto& decision : RunBalancer()) {
+    // A run can send the step down of the second or third tablet. It fails, and no later run
+    // sends it again.
+    std::set<TabletId> failed;
+    std::vector<Decision> decisions;
+    for (int run = 0; run < 3; ++run) {
+      decisions = RunBalancer();
+      bool sent_failing_step_down = false;
+      for (const auto& decision : decisions) {
+        if (decision == expected) {
+          continue;
+        }
+        ASSERT_EQ(decision.kind, DecisionKind::kStepDown) << decision.ToString();
+        ASSERT_EQ(decision.to_ts, low_ts) << decision.ToString();
+        ASSERT_TRUE(failed.insert(decision.tablet_id).second) << decision.ToString();
+        sent_failing_step_down = true;
+      }
+      if (!sent_failing_step_down) {
+        break;
+      }
+      ASSERT_OK(WaitForFailedStepDowns());
+      DropTasks();
+    }
+    for (const auto& decision : decisions) {
       ASSERT_EQ(decision, expected) << decision.ToString();
     }
     DropTasks();
+    leader_step_down_service_->ClearFailures();
   }
 
   std::string universe_uuid_;
   // The placement uuid of the live cluster in the cluster config.
   std::string live_placement_uuid_;
   std::map<TabletServerId, SimTServer> tservers_;
+  // The RPC server of all tservers of the test.
+  MetricRegistry ts_metric_registry_;
+  std::unique_ptr<rpc::Messenger> ts_messenger_;
+  std::shared_ptr<DeleteTabletService> delete_tablet_service_;
+  scoped_refptr<rpc::ServicePool> ts_service_pool_;
+  std::shared_ptr<LeaderStepDownService> leader_step_down_service_;
+  scoped_refptr<rpc::ServicePool> ts_consensus_service_pool_;
+  bool ts_acceptor_started_ = false;
   std::map<TabletId, SimTablet> tablets_;
   std::vector<TableInfoPtr> tables_;
   std::unordered_set<const server::MonitoredTask*> seen_tasks_;
@@ -1471,14 +1857,11 @@ void ClusterBalancerRunTest::MovesLeadersToPreferredZones() {
 
 // A split parent with running children is about to be deleted. The balancer does not copy it.
 void ClusterBalancerRunTest::DoesNotMoveSplitParent() {
-  auto tablet_ids = ASSERT_RESULT(SetUpThreeTServers({"ts1", "ts2", "ts3"}));
-  {
-    auto parent = ASSERT_RESULT(catalog_manager().GetTabletInfo(tablet_ids[0]));
-    auto lock = parent->LockForWrite();
-    lock.mutable_data()->pb.add_split_tablet_ids(tablet_ids[1]);
-    lock.mutable_data()->pb.add_split_tablet_ids(tablet_ids[2]);
-    lock.Commit();
-  }
+  auto tablet_ids = ASSERT_RESULT(SetUpThreeTServers({"ts1"}));
+  auto child_ids = ASSERT_RESULT(SplitTablet(tablet_ids[0]));
+  Place(child_ids[0], {"ts1", "ts2", "ts3"}, "ts2");
+  Place(child_ids[1], {"ts1", "ts2", "ts3"}, "ts3");
+  ASSERT_OK(Sync());
   ASSERT_OK(AddTServer("ts4", "z1"));
   auto decisions = ASSERT_RESULT(BalanceUntilQuiet());
   ASSERT_TRUE(HasKind(decisions, DecisionKind::kAdd));
@@ -1606,16 +1989,34 @@ void ClusterBalancerRunTest::MovesReplicaOutOfZoneOutsideThePlacement() {
 void ClusterBalancerRunTest::DoesNotMoveLeaderToTServerThatFailedStepDown() {
   auto tablet_ids = ASSERT_RESULT(SetUpThreeTServers({"ts1", "ts1", "ts1", "ts1"}));
   for (const auto& tablet_id : tablet_ids) {
-    auto tablet = ASSERT_RESULT(catalog_manager().GetTabletInfo(tablet_id));
-    tablet->RegisterLeaderStepDownFailure("ts2", MonoDelta::FromMilliseconds(1));
+    leader_step_down_service_->SetFailure(tablet_id, "ts2", MonoDelta::FromMilliseconds(1));
   }
-  auto decisions = RunBalancer();
+  // The step downs in favor of ts2 fail. A tablet gets one of them at most.
+  std::set<TabletId> failed;
+  std::vector<Decision> decisions;
+  for (int run = 0; run < 10; ++run) {
+    decisions = RunBalancer();
+    bool sent_failing_step_down = false;
+    for (const auto& decision : decisions) {
+      ASSERT_EQ(decision.kind, DecisionKind::kStepDown) << decision.ToString();
+      if (decision.to_ts == "ts2") {
+        ASSERT_TRUE(failed.insert(decision.tablet_id).second) << decision.ToString();
+        sent_failing_step_down = true;
+      }
+    }
+    if (!sent_failing_step_down) {
+      break;
+    }
+    ASSERT_OK(WaitForFailedStepDowns());
+    DropTasks();
+  }
+  ASSERT_FALSE(failed.empty());
   ASSERT_FALSE(decisions.empty());
   for (const auto& decision : decisions) {
-    ASSERT_EQ(decision.kind, DecisionKind::kStepDown) << decision.ToString();
     ASSERT_EQ(decision.to_ts, "ts3") << decision.ToString();
   }
   DropTasks();
+  leader_step_down_service_->ClearFailures();
 }
 
 void ClusterBalancerRunTest::TestFlagsLimitTheRun() {
@@ -1709,7 +2110,7 @@ void ClusterBalancerRunTest::BalancesLoadOverAllTables() {
 }
 
 void ClusterBalancerRunTest::BalancesWithoutDriveAwareness() {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_load_balancer_drive_aware) = false;
+  ASSERT_OK(SET_FLAG(load_balancer_drive_aware, false));
   ASSERT_OK(SetUpThreeTServers({"ts1", "ts1", "ts1", "ts1"}));
   ASSERT_OK(AddTServer("ts4", "z1"));
   ASSERT_OK(BalanceUntilQuiet());
@@ -1754,7 +2155,7 @@ void ClusterBalancerRunTest::ReportsLastRunAndObeysEnabledSwitch() {
 
 // The transaction status tables do not use the preferred zones. User tables are not affected.
 void ClusterBalancerRunTest::BalancesLeadersWithoutPreferredZonesForTransactionTables() {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_tables_use_preferred_zones) = false;
+  ASSERT_OK(SET_FLAG(transaction_tables_use_preferred_zones, false));
   ASSERT_OK(SetUpThreeTServers({"ts1", "ts1", "ts1", "ts1", "ts1", "ts1"}));
   ASSERT_OK(BalanceUntilQuiet());
   ASSERT_EQ(LeaderCounts(), (std::map<TabletServerId, int>{{"ts1", 2}, {"ts2", 2}, {"ts3", 2}}));
@@ -1947,13 +2348,24 @@ void ClusterBalancerRunTest::DoesNotAddMissingReplicaToTServerOutsideThePlacemen
 void ClusterBalancerRunTest::DoesNotAddTabletThatTServerStillDeletes() {
   auto tablet_ids = ASSERT_RESULT(SetUpThreeTServers({"ts1", "ts2", "ts3", "ts1"}));
   ASSERT_OK(AddTServer("ts4", "z1"));
+  // ts4 reports a replica from an old config of the tablet. The master tells ts4 to delete it,
+  // and ts4 does not answer.
+  auto& ts4 = tservers_.at("ts4");
+  delete_tablet_service_->SetAnswers("ts4", false);
+  ts4.old_replicas.insert(tablet_ids[0]);
+  ASSERT_OK(SendHeartbeat(&ts4));
   auto ts4_desc = ASSERT_RESULT(mini_master_->master()->ts_manager()->LookupTSByUUID("ts4"));
-  ts4_desc->AddPendingTabletDelete(tablet_ids[0]);
+  ASSERT_OK(WaitFor(
+      [&ts4_desc]() -> Result<bool> { return ts4_desc->HasTabletDeletePending(); },
+      MonoDelta::FromSeconds(30), "The master waits for ts4 to delete the tablet"));
   auto decisions = RunBalancer();
   ASSERT_TRUE(HasKind(decisions, DecisionKind::kAdd));
   for (const auto& decision : decisions) {
     ASSERT_NE(decision.tablet_id, tablet_ids[0]) << decision.ToString();
   }
+  ts4.old_replicas.clear();
+  delete_tablet_service_->SetAnswers("ts4", true);
+  ASSERT_OK(WaitForTabletDeletes());
   DropTasks();
 }
 
@@ -2193,10 +2605,18 @@ void ClusterBalancerRunTest::BalancesWithoutCloudInfoSimilarity() {
 void ClusterBalancerRunTest::MovesLeaderToTServerWithOldStepDownFailure() {
   auto tablet_ids = ASSERT_RESULT(SetUpThreeTServers({"ts1", "ts1", "ts1", "ts1", "ts1", "ts1"}));
   for (const auto& tablet_id : tablet_ids) {
-    auto tablet = ASSERT_RESULT(catalog_manager().GetTabletInfo(tablet_id));
-    tablet->RegisterLeaderStepDownFailure("ts2", MonoDelta::FromSeconds(3600));
-    tablet->RegisterLeaderStepDownFailure("ts3", MonoDelta::FromSeconds(3600));
+    leader_step_down_service_->SetFailure(tablet_id, "ts2", MonoDelta::FromSeconds(3600));
+    leader_step_down_service_->SetFailure(tablet_id, "ts3", MonoDelta::FromSeconds(3600));
   }
+  auto failed_run = RunBalancer();
+  ASSERT_TRUE(HasKind(failed_run, DecisionKind::kStepDown)) << AsString(failed_run);
+  ASSERT_OK(WaitForFailedStepDowns());
+  DropTasks();
+  leader_step_down_service_->ClearFailures();
+  // The balancer sends the same step downs again.
+  auto decisions = RunBalancer();
+  ASSERT_EQ(decisions, failed_run);
+  ASSERT_OK(ApplyDecisions(decisions));
   ASSERT_OK(BalanceUntilQuiet());
   ASSERT_EQ(LeaderCounts(), (std::map<TabletServerId, int>{{"ts1", 2}, {"ts2", 2}, {"ts3", 2}}));
 }
@@ -2318,18 +2738,13 @@ void ClusterBalancerRunTest::DoesNotMigrateSplitParent() {
   ASSERT_OK(AddTServer("ts1", "z1", "", {"ssd", "hdd"}));
   ASSERT_OK(AddTServer("ts2", "z2", "", {"ssd", "hdd"}));
   ASSERT_OK(AddTServer("ts3", "z3", "", {"ssd", "hdd"}));
-  auto tablet_ids = ASSERT_RESULT(CreateTestTable("test_table", 3));
-  for (size_t i = 0; i < tablet_ids.size(); ++i) {
-    Place(tablet_ids[i], {"ts1", "ts2", "ts3"}, Format("ts$0", i + 1));
-  }
+  auto tablet_ids = ASSERT_RESULT(CreateTestTable("test_table", 1));
+  Place(tablet_ids[0], {"ts1", "ts2", "ts3"}, "ts1");
   ASSERT_OK(Sync());
-  {
-    auto parent = ASSERT_RESULT(catalog_manager().GetTabletInfo(tablet_ids[0]));
-    auto lock = parent->LockForWrite();
-    lock.mutable_data()->pb.add_split_tablet_ids(tablet_ids[1]);
-    lock.mutable_data()->pb.add_split_tablet_ids(tablet_ids[2]);
-    lock.Commit();
-  }
+  auto child_ids = ASSERT_RESULT(SplitTablet(tablet_ids[0]));
+  Place(child_ids[0], {"ts1", "ts2", "ts3"}, "ts2");
+  Place(child_ids[1], {"ts1", "ts2", "ts3"}, "ts3");
+  ASSERT_OK(Sync());
   ASSERT_OK(ChangeClusterConfig([](SysClusterConfigEntryPB* config) {
     auto& live_replicas = *config->mutable_replication_info()->mutable_live_replicas();
     live_replicas.set_num_replicas(3);
@@ -2422,7 +2837,7 @@ void ClusterBalancerRunTest::TableWithoutReadReplicasGetsNone() {
 }
 
 void ClusterBalancerRunTest::BalancesLeadersWithPreferredZonesForTransactionTables() {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_tables_use_preferred_zones) = true;
+  ASSERT_OK(SET_FLAG(transaction_tables_use_preferred_zones, true));
   ASSERT_OK(SetUpThreeTServers({"ts1", "ts1", "ts1", "ts1", "ts1", "ts1"}));
   ASSERT_OK(BalanceUntilQuiet());
   ASSERT_EQ(LeaderCounts(), (std::map<TabletServerId, int>{{"ts1", 2}, {"ts2", 2}, {"ts3", 2}}));
@@ -2571,6 +2986,115 @@ TEST_F(ClusterBalancerRunTest, DoesNotMigrateReplicaOnDeadTServer) {
   DropTasks();
 }
 
+// A tier migration in flight in a table that the run skips does not use the limit.
+TEST_F(ClusterBalancerRunTest, TierMigrationInSkippedTableIsNotInFlight) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tiered_storage) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_load_balancer_max_concurrent_tier_migrations) = 1;
+  ASSERT_OK(AddTServer("ts1", "z1", "", {"ssd", "hdd"}));
+  ASSERT_OK(AddTServer("ts2", "z2", "", {"ssd", "hdd"}));
+  ASSERT_OK(AddTServer("ts3", "z3", "", {"ssd", "hdd"}));
+  auto first_tablet_ids = ASSERT_RESULT(CreateTestTable("first_table", 1));
+  auto second_tablet_ids = ASSERT_RESULT(CreateTestTable("second_table", 1));
+  Place(first_tablet_ids[0], {"ts1", "ts2", "ts3"}, "ts1");
+  Place(second_tablet_ids[0], {"ts1", "ts2", "ts3"}, "ts1");
+  auto& ts1_replica = tablets_.at(first_tablet_ids[0]).replicas.at("ts1");
+  ts1_replica.current_tier = "ssd";
+  ts1_replica.target_tier = "hdd";
+  ts1_replica.tier_state = tserver::TierMigrationStatusPB::IN_PROGRESS;
+  ASSERT_OK(Sync());
+  ASSERT_OK(ChangeClusterConfig([](SysClusterConfigEntryPB* config) {
+    auto& live_replicas = *config->mutable_replication_info()->mutable_live_replicas();
+    live_replicas.set_num_replicas(3);
+    live_replicas.set_storage_tier("hdd");
+  }));
+
+  // The migration of the first table uses the limit.
+  ASSERT_FALSE(HasKind(RunBalancer(), DecisionKind::kAlterTier));
+  DropTasks();
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_load_balancer_skip_table_id) = tables_[0]->id();
+  auto decisions = RunBalancer();
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_load_balancer_skip_table_id) = "";
+  int num_migrations = 0;
+  for (const auto& decision : decisions) {
+    if (decision.kind == DecisionKind::kAlterTier) {
+      ASSERT_EQ(decision.tablet_id, second_tablet_ids[0]) << decision.ToString();
+      ++num_migrations;
+    }
+  }
+  ASSERT_EQ(num_migrations, 1) << AsString(decisions);
+  DropTasks();
+}
+
+// A tier migration in flight on ts3 uses the limit only while ts3 is live.
+TEST_F(ClusterBalancerRunTest, TierMigrationOnDeadTServerIsNotInFlight) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tiered_storage) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_unresponsive_timeout_ms) = 2000;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_load_balancer_max_concurrent_tier_migrations) = 1;
+  ASSERT_OK(AddTServer("ts1", "z1", "", {"ssd", "hdd"}));
+  ASSERT_OK(AddTServer("ts2", "z2", "", {"ssd", "hdd"}));
+  ASSERT_OK(AddTServer("ts3", "z3", "", {"ssd", "hdd"}));
+  auto tablet_ids = ASSERT_RESULT(CreateTestTable("test_table", 1));
+  Place(tablet_ids[0], {"ts1", "ts2", "ts3"}, "ts1");
+  auto& replicas = tablets_.at(tablet_ids[0]).replicas;
+  replicas.at("ts3").current_tier = "ssd";
+  replicas.at("ts3").target_tier = "hdd";
+  replicas.at("ts3").tier_state = tserver::TierMigrationStatusPB::IN_PROGRESS;
+  ASSERT_OK(Sync());
+  ASSERT_OK(ChangeClusterConfig([this](SysClusterConfigEntryPB* config) {
+    auto& live_replicas = *config->mutable_replication_info()->mutable_live_replicas();
+    live_replicas.set_num_replicas(3);
+    live_replicas.set_storage_tier("hdd");
+    *config->mutable_server_blacklist()->add_hosts() = tservers_.at("ts3").addr;
+  }));
+  ASSERT_OK(Sync());
+
+  // ts3 is live: its migration uses the limit.
+  ASSERT_FALSE(HasKind(RunBalancer(), DecisionKind::kAlterTier));
+  DropTasks();
+
+  // ts3 is dead: its migration does not use the limit.
+  tservers_.at("ts3").sends_heartbeats = false;
+  ASSERT_OK(WaitFor([this]() -> Result<bool> {
+    RETURN_NOT_OK(Sync());
+    return catalog_manager().cluster_balancer()->TEST_IsTServerDead("ts3");
+  }, MonoDelta::FromSeconds(30), "The balancer counts ts3 as dead"));
+  std::vector<TabletServerId> migrated;
+  for (const auto& decision : RunBalancer()) {
+    if (decision.kind == DecisionKind::kAlterTier) {
+      migrated.push_back(decision.to_ts);
+    }
+  }
+  ASSERT_EQ(migrated.size(), 1) << AsString(migrated);
+  ASSERT_NE(migrated[0], "ts3");
+  DropTasks();
+
+  // The migration that the balancer started is done. This run sees the report of it.
+  replicas.at(migrated[0]).current_tier = "hdd";
+  replicas.at(migrated[0]).target_tier = "hdd";
+  replicas.at(migrated[0]).tier_state = tserver::TierMigrationStatusPB::DONE;
+  ASSERT_OK(Sync());
+  ASSERT_FALSE(HasKind(RunBalancer(), DecisionKind::kAlterTier));
+  DropTasks();
+
+  // ts3 is back: its migration uses the limit again.
+  tservers_.at("ts3").registered = false;
+  tservers_.at("ts3").sends_heartbeats = true;
+  ASSERT_OK(WaitFor([this]() -> Result<bool> {
+    RETURN_NOT_OK(Sync());
+    return !VERIFY_RESULT(catalog_manager().cluster_balancer()->TEST_IsTServerDead("ts3"));
+  }, MonoDelta::FromSeconds(30), "The balancer counts ts3 as live"));
+  ASSERT_FALSE(HasKind(RunBalancer(), DecisionKind::kAlterTier));
+  DropTasks();
+
+  // The migration on ts3 is done: the last replica gets its migration.
+  replicas.at("ts3").current_tier = "hdd";
+  replicas.at("ts3").tier_state = tserver::TierMigrationStatusPB::DONE;
+  ASSERT_OK(Sync());
+  ASSERT_TRUE(HasKind(RunBalancer(), DecisionKind::kAlterTier));
+  DropTasks();
+}
+
 // The tablet has four replicas and one is removed. That replica gets no tier migration.
 void ClusterBalancerRunTest::DoesNotMigrateReplicaThatIsRemoved() {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tiered_storage) = true;
@@ -2667,19 +3191,14 @@ void ClusterBalancerRunTest::SplitParentIsStillRepaired() {
   ASSERT_OK(AddTServer("ts2", "z2"));
   ASSERT_OK(AddTServer("ts3", "z3"));
   ASSERT_OK(AddTServer("ts4", "z1"));
-  auto tablet_ids = ASSERT_RESULT(CreateTestTable("test_table", 3));
+  auto tablet_ids = ASSERT_RESULT(CreateTestTable("test_table", 1));
   const auto& parent_id = tablet_ids[0];
   Place(parent_id, {"ts1", "ts2"}, "ts2");
-  Place(tablet_ids[1], {"ts1", "ts2", "ts3"}, "ts2");
-  Place(tablet_ids[2], {"ts1", "ts2", "ts3"}, "ts3");
   ASSERT_OK(Sync());
-  {
-    auto parent = ASSERT_RESULT(catalog_manager().GetTabletInfo(parent_id));
-    auto lock = parent->LockForWrite();
-    lock.mutable_data()->pb.add_split_tablet_ids(tablet_ids[1]);
-    lock.mutable_data()->pb.add_split_tablet_ids(tablet_ids[2]);
-    lock.Commit();
-  }
+  auto child_ids = ASSERT_RESULT(SplitTablet(parent_id));
+  Place(child_ids[0], {"ts1", "ts2", "ts3"}, "ts2");
+  Place(child_ids[1], {"ts1", "ts2", "ts3"}, "ts3");
+  ASSERT_OK(Sync());
   const auto has_decision_for_parent = [&parent_id](
       const std::vector<Decision>& decisions, DecisionKind kind) {
     return std::any_of(decisions.begin(), decisions.end(), [&](const Decision& decision) {
@@ -2718,24 +3237,38 @@ void ClusterBalancerRunTest::SplitParentIsStillRepaired() {
 
 // A hidden tablet and a split parent whose children do not run are balanced as other tablets.
 void ClusterBalancerRunTest::BalancesHiddenTabletAndSplitParentWithoutRunningChildren() {
-  auto tablet_ids = ASSERT_RESULT(SetUpThreeTServers({"ts1", "ts1", "ts1", "ts1"}));
+  auto tablet_ids = ASSERT_RESULT(SetUpThreeTServers({"ts1", "ts1"}));
+  auto schedule_id = ASSERT_RESULT(CreateSnapshotSchedule());
+
+  // The children of the first tablet do not run.
+  ASSERT_RESULT(SplitTablet(tablet_ids[0]));
+
+  // The children of the second tablet run. The master deletes the parent, and the snapshot
+  // schedule keeps it as a hidden tablet.
+  auto child_ids = ASSERT_RESULT(SplitTablet(tablet_ids[1]));
+  Place(child_ids[0], {"ts1", "ts2", "ts3"}, "ts1");
+  Place(child_ids[1], {"ts1", "ts2", "ts3"}, "ts1");
+  ASSERT_OK(Sync());
   {
-    auto parent = ASSERT_RESULT(catalog_manager().GetTabletInfo(tablet_ids[0]));
-    auto lock = parent->LockForWrite();
-    lock.mutable_data()->pb.add_split_tablet_ids("child-that-does-not-run");
-    lock.Commit();
+    DeleteNotServingTabletRequestPB req;
+    DeleteNotServingTabletResponsePB resp;
+    req.set_tablet_id(tablet_ids[1]);
+    ASSERT_OK(catalog_manager().DeleteNotServingTablet(
+        &req, &resp, nullptr /* rpc */, catalog_manager().GetLeaderEpochInternal()));
   }
+  ASSERT_OK(Sync());
   {
     auto hidden = ASSERT_RESULT(catalog_manager().GetTabletInfo(tablet_ids[1]));
-    auto lock = hidden->LockForWrite();
-    lock.mutable_data()->pb.set_hide_hybrid_time(1);
-    lock.Commit();
+    ASSERT_TRUE(hidden->LockForRead()->is_hidden());
   }
+
   ASSERT_OK(AddTServer("ts4", "z1"));
   ASSERT_OK(BalanceUntilQuiet());
   ASSERT_EQ(
       ReplicaCounts(),
       (std::map<TabletServerId, int>{{"ts1", 3}, {"ts2", 3}, {"ts3", 3}, {"ts4", 3}}));
+  // The next block deletes its tables without a schedule.
+  ASSERT_OK(DeleteSnapshotSchedule(schedule_id));
 }
 
 // No tablet has a leader. The balancer still starts to move replicas to the new tserver.
@@ -3139,6 +3672,87 @@ void ClusterBalancerRunTest::SkipsYsqlTableWithoutTablespaceInfo() {
   ASSERT_TRUE(RunBalancer().empty());
 }
 
+// The table is in a tablespace with one replica in each of z1, z2 and z3. The placement of the
+// tablespace changes to z1, z2 and z4 between two runs.
+TEST_F(ClusterBalancerRunTest, TablespacePlacementChange) {
+  ASSERT_OK(AddTServer("ts1", "z1"));
+  ASSERT_OK(AddTServer("ts2", "z2"));
+  ASSERT_OK(AddTServer("ts3", "z3"));
+  ASSERT_OK(AddTServer("ts4", "z4"));
+  CreateNamespaceResponsePB ns_resp;
+  ASSERT_OK(CreateNamespace("test_tablespace_ns", YQL_DATABASE_PGSQL, &ns_resp));
+  auto tablet_ids = ASSERT_RESULT(
+      CreateTestTable("test_table", 1, nullptr /* replication_info */, ns_resp.id()));
+  const auto table_id = tables_.back()->id();
+  Place(tablet_ids[0], {"ts1", "ts2", "ts3"}, "ts1");
+  ASSERT_OK(Sync());
+
+  SetTablespacePlacement(table_id, {"z1", "z2", "z3"});
+  auto decisions = RunBalancer();
+  ASSERT_TRUE(decisions.empty()) << AsString(decisions);
+
+  SetTablespacePlacement(table_id, {"z1", "z2", "z4"});
+  ASSERT_EQ(RunBalancer(), (std::vector<Decision>{{DecisionKind::kAdd, tablet_ids[0], "", "ts4"}}));
+  DropTasks();
+}
+
+// The table and the cluster config have no number of replicas, so the table uses
+// FLAGS_replication_factor. The run after a change of the flag uses the new value.
+TEST_F(ClusterBalancerRunTest, ReplicationFactorFlagChange) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_replication_factor) = 3;
+  ASSERT_OK(AddTServer("ts1", "z1"));
+  ASSERT_OK(AddTServer("ts2", "z2"));
+  ASSERT_OK(AddTServer("ts3", "z3"));
+  ASSERT_OK(AddTServer("ts4", "z4"));
+  auto tablet_ids = ASSERT_RESULT(CreateTestTable("test_table", 1));
+  Place(tablet_ids[0], {"ts1", "ts2", "ts3"}, "ts1");
+  ASSERT_OK(Sync());
+
+  auto decisions = RunBalancer();
+  ASSERT_TRUE(decisions.empty()) << AsString(decisions);
+
+  ASSERT_OK(SET_FLAG(replication_factor, 4));
+  ASSERT_EQ(RunBalancer(), (std::vector<Decision>{{DecisionKind::kAdd, tablet_ids[0], "", "ts4"}}));
+  DropTasks();
+}
+
+// The cluster config asks for zones z1, z2, z4; the second table has its own placement with
+// zones z1, z2, z3. After a restart of the master the balancer still uses the cluster placement
+// for the first table and the table placement for the second one.
+TEST_F(ClusterBalancerRunTest, PlacementAfterMasterRestart) {
+  ASSERT_OK(ChangeClusterConfig([](SysClusterConfigEntryPB* config) {
+    auto& live_replicas = *config->mutable_replication_info()->mutable_live_replicas();
+    live_replicas.set_num_replicas(3);
+    AddBlock(&live_replicas, "z1", 1 /* min_replicas */);
+    AddBlock(&live_replicas, "z2", 1 /* min_replicas */);
+    AddBlock(&live_replicas, "z4", 1 /* min_replicas */);
+  }));
+  ASSERT_OK(AddTServer("ts1", "z1"));
+  ASSERT_OK(AddTServer("ts2", "z2"));
+  ASSERT_OK(AddTServer("ts3", "z3"));
+  ASSERT_OK(AddTServer("ts4", "z4"));
+  auto cluster_placement_tablets = ASSERT_RESULT(CreateTestTable("cluster_placement_table", 1));
+  ReplicationInfoPB table_replication_info;
+  auto& table_live_replicas = *table_replication_info.mutable_live_replicas();
+  table_live_replicas.set_num_replicas(3);
+  AddBlock(&table_live_replicas, "z1", 1 /* min_replicas */);
+  AddBlock(&table_live_replicas, "z2", 1 /* min_replicas */);
+  AddBlock(&table_live_replicas, "z3", 1 /* min_replicas */);
+  auto table_placement_tablets =
+      ASSERT_RESULT(CreateTestTable("table_placement_table", 1, &table_replication_info));
+  Place(cluster_placement_tablets[0], {"ts1", "ts2", "ts3"}, "ts1");
+  Place(table_placement_tablets[0], {"ts1", "ts2", "ts3"}, "ts1");
+  ASSERT_OK(Sync());
+
+  const std::vector<Decision> expected{
+      {DecisionKind::kAdd, cluster_placement_tablets[0], "", "ts4"}};
+  ASSERT_EQ(RunBalancer(), expected);
+
+  ASSERT_OK(RestartMaster());
+  ASSERT_EQ(RunBalancer(), expected);
+  DropTasks();
+}
+
 // The tablet has no read replica yet. The balancer is switched off while the run for the live
 // placement is in progress, so the run for the read replica placement does nothing.
 TEST_F(ClusterBalancerRunTest, SwitchOffDuringLiveRunSkipsReadReplicaRun) {
@@ -3357,8 +3971,31 @@ TEST_F(ClusterBalancerRunTest, TServerThatDiesDuringRunGetsNoReplica) {
   DropTasks();
 }
 
-// A tablet is split after the run copied the tablet map. The run finds the two child tablets in
-// the table, but not in its copy, and skips them. The next run handles them.
+// Runs an action once, in the thread that reaches the sync point, and then lets it continue.
+class SyncPointAction {
+ public:
+  SyncPointAction(const std::string& point, std::function<void()> action) {
+    sync_point_->SetCallBack(point, [this, action = std::move(action)](void*) {
+      if (!fired_.exchange(true)) {
+        action();
+      }
+    });
+    sync_point_->EnableProcessing();
+  }
+
+  bool fired() const { return fired_; }
+
+ private:
+  std::atomic<bool> fired_{false};
+  // Declared last, so that it removes the callback before fired_ goes away.
+  SyncPointScope sync_point_;
+};
+
+// The processing thread of the balancer queue, before it applies an item.
+const char* const kBeforeQueueApply = "ClusterBalancerQueue::Run:BeforeApply";
+
+// A tablet is split after the run started. The run finds the two child tablets in the table, but
+// not in its tablet map, and skips them. The next run handles them.
 TEST_F(ClusterBalancerRunTest, SkipsTabletsCreatedAfterRunStarted) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tiered_storage) = true;
   ASSERT_OK(AddTServer("ts1", "z1", "", {"ssd", "hdd"}));
@@ -3369,6 +4006,12 @@ TEST_F(ClusterBalancerRunTest, SkipsTabletsCreatedAfterRunStarted) {
   const auto parent_id = tablet_ids[0];
   // ts1 gets the leaders of both children, so only a child is a candidate for a leader move.
   Place(parent_id, {"ts1", "ts2", "ts3"}, "ts2");
+  // The parent is on the tier of the placement, so no run has a tier migration to send for it.
+  for (auto& [ts_uuid, replica] : tablets_.at(parent_id).replicas) {
+    replica.current_tier = "hdd";
+    replica.target_tier = "hdd";
+    replica.tier_state = tserver::TierMigrationStatusPB::DONE;
+  }
   ASSERT_OK(Sync());
   ASSERT_OK(ChangeClusterConfig([](SysClusterConfigEntryPB* config) {
     auto& live_replicas = *config->mutable_replication_info()->mutable_live_replicas();
@@ -3381,8 +4024,16 @@ TEST_F(ClusterBalancerRunTest, SkipsTabletsCreatedAfterRunStarted) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_load_balancer_wait_ms) = 3000;
   Status split_status;
   std::vector<TabletId> child_ids;
-  std::thread split([this, &parent_id, &split_status, &child_ids] {
+  // The balancer queue does not apply the changes of the split until the run has ended.
+  std::atomic<bool> run_ended{false};
+  std::optional<SyncPointAction> hold_queue;
+  std::thread split([this, &parent_id, &split_status, &child_ids, &run_ended, &hold_queue] {
     SleepFor(MonoDelta::FromMilliseconds(500));
+    hold_queue.emplace(kBeforeQueueApply, [&run_ended] {
+      while (!run_ended) {
+        SleepFor(MonoDelta::FromMilliseconds(1));
+      }
+    });
     split_status = [&]() -> Status {
       auto parent = VERIFY_RESULT(catalog_manager().GetTabletInfo(parent_id));
       RETURN_NOT_OK(catalog_manager().TEST_SplitTablet(parent, 32768 /* split_hash_code */));
@@ -3399,6 +4050,7 @@ TEST_F(ClusterBalancerRunTest, SkipsTabletsCreatedAfterRunStarted) {
     }();
   });
   auto decisions = RunBalancer();
+  run_ended = true;
   split.join();
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_load_balancer_wait_ms) = 0;
   ASSERT_OK(split_status);
@@ -3431,8 +4083,8 @@ void ClusterBalancerRunTest::RemovesNotStartedReplicaFromBlacklistedTServer() {
   DropTasks();
 }
 
-// A tablet is split after the run copied the tablet map. Each child has two replicas in z1,
-// which has a maximum of one. The run skips the children, the next run adds a replica in z2.
+// A tablet is split after the run started. Each child has two replicas in z1, which has a
+// maximum of one. The run skips the children, the next run adds a replica in z2.
 TEST_F(ClusterBalancerRunTest, SkipsTabletAboveZoneMaximumCreatedAfterRunStarted) {
   ASSERT_OK(AddTServer("ts1", "z1"));
   ASSERT_OK(AddTServer("ts2", "z2"));
@@ -3452,8 +4104,16 @@ TEST_F(ClusterBalancerRunTest, SkipsTabletAboveZoneMaximumCreatedAfterRunStarted
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_load_balancer_wait_ms) = 3000;
   Status split_status;
   std::vector<TabletId> child_ids;
-  std::thread split([this, &parent_id, &split_status, &child_ids] {
+  // The balancer queue does not apply the changes of the split until the run has ended.
+  std::atomic<bool> run_ended{false};
+  std::optional<SyncPointAction> hold_queue;
+  std::thread split([this, &parent_id, &split_status, &child_ids, &run_ended, &hold_queue] {
     SleepFor(MonoDelta::FromMilliseconds(500));
+    hold_queue.emplace(kBeforeQueueApply, [&run_ended] {
+      while (!run_ended) {
+        SleepFor(MonoDelta::FromMilliseconds(1));
+      }
+    });
     split_status = [&]() -> Status {
       auto parent = VERIFY_RESULT(catalog_manager().GetTabletInfo(parent_id));
       RETURN_NOT_OK(catalog_manager().TEST_SplitTablet(parent, 32768 /* split_hash_code */));
@@ -3470,6 +4130,7 @@ TEST_F(ClusterBalancerRunTest, SkipsTabletAboveZoneMaximumCreatedAfterRunStarted
     }();
   });
   auto decisions = RunBalancer();
+  run_ended = true;
   split.join();
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_load_balancer_wait_ms) = 0;
   ASSERT_OK(split_status);
@@ -3498,16 +4159,34 @@ void ClusterBalancerRunTest::DoesNotMoveLeaderWhenStepDownFailureGetsOldDuringRu
   ASSERT_OK(Sync());
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_load_balancer_max_concurrent_moves) = 100;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_min_leader_stepdown_retry_interval_ms) = 5000;
+  // Every other step down fails, 2000 ms after the election that the new leader lost.
+  const auto pending = std::ranges::find_if(first_run, [](const Decision& decision) {
+    return decision.kind == DecisionKind::kStepDown;
+  });
   for (const auto& tablet_id : tablet_ids) {
-    auto tablet = ASSERT_RESULT(catalog_manager().GetTabletInfo(tablet_id));
-    tablet->RegisterLeaderStepDownFailure("ts2", MonoDelta::FromMilliseconds(3000));
-    tablet->RegisterLeaderStepDownFailure("ts3", MonoDelta::FromMilliseconds(3000));
+    for (const TabletServerId new_leader : {"ts2", "ts3"}) {
+      if (tablet_id != pending->tablet_id || new_leader != pending->to_ts) {
+        leader_step_down_service_->SetFailure(
+            tablet_id, new_leader, MonoDelta::FromMilliseconds(2000));
+      }
+    }
   }
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_load_balancer_wait_after_count_pending_tasks_ms) = 3000;
+  const auto failures_start = MonoTime::Now();
+  for (int run = 0; run < 10; ++run) {
+    auto failed_run = RunBalancer();
+    if (failed_run.empty()) {
+      break;
+    }
+    ASSERT_OK(WaitForFailedStepDowns());
+  }
+  // All failures are still recent when the next run reads them.
+  ASSERT_LT(MonoTime::Now() - failures_start, MonoDelta::FromMilliseconds(2500));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_load_balancer_wait_after_count_pending_tasks_ms) = 3500;
   auto decisions = RunBalancer();
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_load_balancer_wait_after_count_pending_tasks_ms) = 0;
   ASSERT_TRUE(decisions.empty()) << AsString(decisions);
   DropTasks();
+  leader_step_down_service_->ClearFailures();
 }
 
 // z1 has a maximum of one replica and two replicas that start (ts1, ts2). The remove from the
@@ -3647,26 +4326,6 @@ TEST_F(ClusterBalancerRunTest, YB_RELEASE_ONLY_TEST(RemovesReplicaThatIsRunningA
               decisions.end()) << AsString(decisions);
   DropTasks();
 }
-
-// Runs an action once, in the thread that reaches the sync point, and then lets it continue.
-class SyncPointAction {
- public:
-  SyncPointAction(const std::string& point, std::function<void()> action) {
-    sync_point_->SetCallBack(point, [this, action = std::move(action)](void*) {
-      if (!fired_.exchange(true)) {
-        action();
-      }
-    });
-    sync_point_->EnableProcessing();
-  }
-
-  bool fired() const { return fired_; }
-
- private:
-  std::atomic<bool> fired_{false};
-  // Declared last, so that it removes the callback before fired_ goes away.
-  SyncPointScope sync_point_;
-};
 
 const char* const kAnalysisDone = "ClusterLoadBalancer::RunClusterBalancer:AnalysisDone";
 

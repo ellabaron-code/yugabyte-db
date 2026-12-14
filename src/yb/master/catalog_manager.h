@@ -2112,6 +2112,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   int64_t GetNumRelevantReplicas(const BlacklistPB& state, bool leaders_only);
 
   std::shared_ptr<YsqlTablespaceManager> GetTablespaceManager() const;
+  void TEST_SetTablespaceManager(std::shared_ptr<YsqlTablespaceManager> tablespace_manager);
 
   Result<std::map<std::string, KeyRange>> GetTableKeyRanges(const TableId& table_id);
 

@@ -2679,6 +2679,12 @@ std::shared_ptr<YsqlTablespaceManager> CatalogManager::GetTablespaceManager() co
   return tablespace_manager_;
 }
 
+void CatalogManager::TEST_SetTablespaceManager(
+    std::shared_ptr<YsqlTablespaceManager> tablespace_manager) {
+  LockGuard lock(tablespace_mutex_);
+  tablespace_manager_ = std::move(tablespace_manager);
+}
+
 Result<std::optional<TablespaceId>> CatalogManager::GetTablespaceForTable(
     const scoped_refptr<TableInfo>& table) const {
   auto tablespace_manager = GetTablespaceManager();
