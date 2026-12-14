@@ -349,6 +349,51 @@ repeat count=3 <<
 >>
 ```
 
+### Scenario writers
+
+`fill.py` writes a scenario that adds filler tables shaped like the dump's until the cluster has
+a target number of tablets. Run the scenario from a snapshot with `--snapshot_dir` to get a
+larger snapshot:
+
+```
+python3 src/yb/tools/master_load_bench/fill.py --input-dir /tmp/mlb-prep \
+    --snapshot /tmp/mlb-snapshot --output /tmp/fill.scenario --target 300000
+build/latest/bin/master-load-bench --flagfile=src/yb/tools/master_load_bench/bench.flags \
+    --from_snapshot=/tmp/mlb-snapshot --scenario=/tmp/fill.scenario --run_seconds=1 \
+    --snapshot_dir=/tmp/mlb-snapshot-large --csv_path=/tmp/mlb-fill.csv
+```
+
+The tables go into two tablespaces of the dump, in its schemas, with its owner and the roles it
+grants to. These names must exist in the cluster, so they are the dump's, and they are not in
+`fill.py`. Put them in `fill_names.json` in the `--input-dir` (or give the file with `--names`),
+and keep that file out of the repo:
+
+```
+{
+  "database": "<database of the dump>",
+  "owner": "<role that owns the tables>",
+  "grants": [["SELECT", "<role>"], ["SELECT,INSERT,DELETE,UPDATE", "<role>"]],
+  "us-east1": {"tablespace": "<tablespace>", "schema": "<schema>"},
+  "us-east4": {"tablespace": "<tablespace>", "parent_schema": "<schema>", "schema": "<schema>"}
+}
+```
+
+`us-east1` gets plain tables, `us-east4` partitioned parents with one child each;
+`--us-east1-share` is the share of the new tablets that go to the first.
+
+`alter.py` writes a scenario that times ALTER TABLE statements on tables of the dump, one
+statement per directive and one phase per command. Nothing is undone, so run the scenario with
+`--from_snapshot` and without `--snapshot_dir`:
+
+```
+python3 src/yb/tools/master_load_bench/alter.py --input-dir /tmp/mlb-prep \
+    --output /tmp/alter.scenario
+```
+
+`grants.scenario` needs no dump: it creates 15 roles and 3600 tables on an empty database and
+runs 54000 grants in four quarters, to show how the cost of a DDL grows with
+`pg_yb_invalidation_messages`. The command is in its header.
+
 ### Catalog batch recording
 
 After the preload (or on restore) the bench opens one fresh connection on the real tserver; the
@@ -400,4 +445,6 @@ can hold several runs; the report takes the last one and says so.
 | `master.flags`, `tserver.flags` | flags for the spawned master and real tserver |
 | `prepare.py` | step 2 |
 | `preload.scenario` | example `--scenario` file (directives run after `--sql_file`) |
+| `fill.py`, `alter.py` | scenario writers: filler tables, ALTER TABLE timing |
+| `grants.scenario` | grants on an empty database |
 | `report.py` | step 6 output post-processing |
