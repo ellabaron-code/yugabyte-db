@@ -62,6 +62,7 @@ class NodeInstancePB;
 namespace master {
 
 struct LeaderEpoch;
+class ClusterBalancerQueue;
 class SysCatalogTable;
 class TSInformationPB;
 class TServerListUpdatePB;
@@ -100,6 +101,9 @@ class TSManager {
  public:
   explicit TSManager(SysCatalogTable& sys_catalog) noexcept;
   virtual ~TSManager() noexcept {}
+
+  // The queue that receives the tablet server changes the cluster balancer works on.
+  void set_cluster_balancer_queue(ClusterBalancerQueue* queue) { cluster_balancer_queue_ = queue; }
 
   // Lookup the tablet server descriptor for the given instance identifier.
   // If the TS has never registered, or this instance doesn't match the
@@ -302,6 +306,8 @@ class TSManager {
   Mutex registration_lock_;
 
   TSDescriptorMap servers_by_id_ GUARDED_BY(map_lock_);
+
+  ClusterBalancerQueue* cluster_balancer_queue_ = nullptr;
 
   YsqlDbPinIndex ysql_db_pin_index_;
   // Latched once every live descriptor has reported pins: a descriptor only becomes live through

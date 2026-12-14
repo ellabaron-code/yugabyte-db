@@ -19,12 +19,15 @@
 #include "yb/consensus/consensus_meta.h"
 
 #include "yb/master/async_rpc_tasks_base.h"
+#include "yb/master/catalog_manager.h"
 #include "yb/master/catalog_manager_util.h"
 #include "yb/master/master.h"
 #include "yb/master/master_cluster.proxy.h"
 #include "yb/master/master_test.proxy.h"
 #include "yb/master/ts_manager.h"
 #include "yb/master/ts_descriptor.h"
+
+#include "yb/rpc/messenger.h"
 
 #include "yb/tserver/tserver_admin.proxy.h"
 #include "yb/tserver/tserver_service.proxy.h"
@@ -49,6 +52,7 @@ DEFINE_test_flag(string, skip_async_insert_packed_schema_for_tablet_id, "",
     "Tablet ID to skip AsyncInsertPackedSchemaForXClusterTarget requests for.");
 
 DECLARE_bool(enable_tiered_storage);
+DECLARE_int32(min_leader_stepdown_retry_interval_ms);
 DECLARE_int32(tablet_creation_timeout_ms);
 DECLARE_int32(TEST_slowdown_alter_table_rpcs_ms);
 
@@ -436,10 +440,13 @@ void AsyncPrepareDeleteTransactionTablet::UnregisterAsyncTaskCallback() {
 Status AsyncDeleteReplica::SetPendingDelete(AddPendingDelete add_pending_delete) {
   auto ts_desc = VERIFY_RESULT(master_->ts_manager()->LookupTSByUUID(permanent_uuid_));
 
+  auto& queue = master_->catalog_manager_impl()->cluster_balancer_queue();
   if (add_pending_delete) {
     ts_desc->AddPendingTabletDelete(tablet_id());
+    queue.PendingDeleteAdded(permanent_uuid_, tablet_id());
   } else {
     ts_desc->ClearPendingTabletDelete(tablet_id());
+    queue.PendingDeleteCleared(permanent_uuid_, tablet_id());
   }
   return Status::OK();
 }
@@ -880,6 +887,35 @@ CommonInfoForRaftTask::CommonInfoForRaftTask(
 
 CommonInfoForRaftTask::~CommonInfoForRaftTask() = default;
 
+void CommonInfoForRaftTask::UnregisterAsyncTaskCallbackInternal() {
+  RetryingTSRpcTaskWithTable::UnregisterAsyncTaskCallbackInternal();
+  if (!started_by_lb()) {
+    return;
+  }
+  auto& queue = master_->catalog_manager_impl()->cluster_balancer_queue();
+  const auto& table_id = tablet_->table()->id();
+  auto self = std::static_pointer_cast<RetryingRpcTask>(shared_from_this());
+  switch (type()) {
+    case server::MonitoredTaskType::kAddServer:
+      queue.TaskRemoved(
+          ClusterBalancerTaskType::kAddReplica, table_id, tablet_id(), change_config_ts_uuid(),
+          std::move(self));
+      break;
+    case server::MonitoredTaskType::kRemoveServer:
+      queue.TaskRemoved(
+          ClusterBalancerTaskType::kRemoveReplica, table_id, tablet_id(),
+          change_config_ts_uuid(), std::move(self));
+      break;
+    case server::MonitoredTaskType::kTryStepDown:
+      queue.TaskRemoved(
+          ClusterBalancerTaskType::kStepDownLeader, table_id, tablet_id(),
+          static_cast<const AsyncTryStepDown*>(this)->new_leader_uuid(), std::move(self));
+      break;
+    default:
+      break;
+  }
+}
+
 TabletId CommonInfoForRaftTask::tablet_id() const {
   return tablet_->tablet_id();
 }
@@ -1118,16 +1154,36 @@ void AsyncTryStepDown::HandleResponse(int attempt) {
       attempt, permanent_uuid(), change_config_ts_uuid_, stepdown_resp_.error(),
       stepdown_failed, also_remove_replica_, tablet_->tablet_id());
 
+  // The failure is of the tablet server that was to become the leader.
   if (stepdown_failed && !new_leader_uuid_.empty()) {
-    tablet_->RegisterLeaderStepDownFailure(new_leader_uuid_,
-        MonoDelta::FromMilliseconds(stepdown_resp_.has_time_since_election_failure_ms() ?
-                                    stepdown_resp_.time_since_election_failure_ms() : 0));
+    const auto time_since_failure = MonoDelta::FromMilliseconds(
+        stepdown_resp_.has_time_since_election_failure_ms() ?
+            stepdown_resp_.time_since_election_failure_ms() : 0);
+    const auto failure_time =
+        tablet_->RegisterLeaderStepDownFailure(new_leader_uuid_, time_since_failure);
+    master_->catalog_manager_impl()->cluster_balancer_queue().LeaderStepDownFailed(
+        tablet_->id(), new_leader_uuid_, failure_time);
+    // The failure is erased when the cluster balancer can send the step down again.
+    const auto delay = std::max<int64_t>(
+        0, FLAGS_min_leader_stepdown_retry_interval_ms - time_since_failure.ToMilliseconds());
+    master_->messenger()->scheduler().Schedule(
+        [master = master_, tablet = tablet_, ts_uuid = new_leader_uuid_, failure_time](
+            const Status& status) {
+          if (status.ok() && tablet->EraseLeaderStepDownFailure(ts_uuid, failure_time)) {
+            master->catalog_manager_impl()->cluster_balancer_queue()
+                .LeaderStepDownFailureExpired(tablet->id(), ts_uuid, failure_time);
+          }
+        },
+        std::chrono::milliseconds(delay));
   }
 
   if (also_remove_replica_) {
     auto task = std::make_shared<AsyncRemoveServerTask>(
         master_, callback_pool_, tablet_, cstate_, change_config_ts_uuid_, epoch(),
         Format("Done stepping down leader. Now removing replica as requested: $0", reason_));
+    master_->catalog_manager_impl()->cluster_balancer_queue().TaskAdded(
+        ClusterBalancerTaskType::kRemoveReplica, tablet_->table()->id(), tablet_->id(),
+        change_config_ts_uuid_, task);
     tablet_->table()->AddTask(task);
     Status status = task->Run();
     WARN_NOT_OK(status, "Failed to send new RemoveServer request");
@@ -1547,6 +1603,13 @@ AsyncAlterTabletTier::AsyncAlterTabletTier(
       target_tier_(std::move(target_tier)),
       reason_(std::move(reason)) {
   deadline_ = UnresponsiveDeadline();
+}
+
+void AsyncAlterTabletTier::UnregisterAsyncTaskCallbackInternal() {
+  RetrySpecificTSRpcTaskWithTable::UnregisterAsyncTaskCallbackInternal();
+  master_->catalog_manager_impl()->cluster_balancer_queue().TaskRemoved(
+      ClusterBalancerTaskType::kAlterTabletTier, tablet_->table()->id(), tablet_id(), ts_uuid(),
+      std::static_pointer_cast<RetryingRpcTask>(shared_from_this()));
 }
 
 TabletId AsyncAlterTabletTier::tablet_id() const {

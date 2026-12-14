@@ -150,9 +150,10 @@ class TSDescriptor : public MetadataCowWrapper<PersistentTServerInfo> {
   // from the heartbeat request. This method also validates that this is the latest heartbeat
   // request received from the tserver. If not, this method does no mutations and returns an error
   // status.
+  // Sets *faulty_drive_changed when the heartbeat changed has_faulty_drive().
   Status UpdateFromHeartbeat(
       const TSHeartbeatRequestPB& req, const TSDescriptor::WriteLock& lock,
-      YsqlDbPinIndex& pin_index);
+      YsqlDbPinIndex& pin_index, bool* faulty_drive_changed = nullptr);
 
   // Return the amount of time since the last heartbeat received from this TS.
   MonoDelta TimeSinceHeartbeat() const;
@@ -352,7 +353,11 @@ class TSDescriptor : public MetadataCowWrapper<PersistentTServerInfo> {
     return ts_metrics_.disable_tablet_split_if_default_ttl;
   }
 
-  void UpdateMetrics(const TServerMetricsPB& metrics);
+  // Returns true when the used or the total space, summed over the paths, changed. The new sums
+  // go to the out parameters.
+  bool UpdateMetrics(
+      const TServerMetricsPB& metrics, uint64_t* disk_used_bytes = nullptr,
+      uint64_t* disk_capacity_bytes = nullptr);
 
   void GetMetrics(TServerMetricsPB* metrics);
 
@@ -409,8 +414,19 @@ class TSDescriptor : public MetadataCowWrapper<PersistentTServerInfo> {
     tserver_list_stamp_.store(stamp, std::memory_order_release);
   }
 
+  // For the quiet timer of the cluster balancer (ClusterBalancerQueue::TServerHeartbeat).
+  // Returns true when the timer did not run.
+  bool TryStartQuietTimer() { return !quiet_timer_running_.exchange(true); }
+  void QuietTimerStopped() { quiet_timer_running_.store(false); }
+  void SetQuiet() { quiet_.store(true); }
+  // Returns true when the tablet server was quiet.
+  bool ClearQuiet() { return quiet_.exchange(false); }
+
  private:
   mutable rw_spinlock mutex_;
+  std::atomic<bool> quiet_timer_running_{false};
+  // No heartbeat for FLAGS_leader_balance_unresponsive_timeout_ms, or no heartbeat yet.
+  std::atomic<bool> quiet_{true};
   std::atomic<uint32_t> tserver_list_stamp_{0};
 
   void ClearYsqlDbPinsUnlocked(YsqlDbPinIndex& pin_index) REQUIRES(mutex_);

@@ -41,6 +41,7 @@
 #include "yb/gutil/map-util.h"
 
 #include "yb/master/catalog_entity_info.h"
+#include "yb/master/cluster_balancer_queue.h"
 #include "yb/master/leader_epoch.h"
 #include "yb/master/master_error.h"
 #include "yb/master/master_heartbeat.pb.h"
@@ -244,7 +245,12 @@ Result<TSDescriptorPtr> TSManager::LookupAndUpdateTSFromHeartbeat(
   auto desc = VERIFY_RESULT(LookupTS(heartbeat_request.common().ts_instance()));
   auto lock = desc->LockForWrite();
   const bool was_live = lock->IsLive();
-  RETURN_NOT_OK(desc->UpdateFromHeartbeat(heartbeat_request, lock, ysql_db_pin_index_));
+  bool faulty_drive_changed = false;
+  RETURN_NOT_OK(desc->UpdateFromHeartbeat(
+      heartbeat_request, lock, ysql_db_pin_index_, &faulty_drive_changed));
+  if (faulty_drive_changed && cluster_balancer_queue_) {
+    cluster_balancer_queue_->TServerFaultyDriveChanged(desc);
+  }
   RETURN_NOT_OK(UpsertIfRequired(epoch, sys_catalog_, desc));
   lock.Commit();
   if (!was_live) {
@@ -318,6 +324,12 @@ Result<std::pair<TSDescriptorPtr, TSCountCallback>> TSManager::DoRegistrationMut
               << " }: " << registration.ShortDebugString();
   }
   StampTServerListChange(*registration_data.desc);
+  if (cluster_balancer_queue_) {
+    for (const auto& replaced_desc : registration_data.replaced_descs) {
+      cluster_balancer_queue_->TServerRemoved(replaced_desc);
+    }
+    cluster_balancer_queue_->TServerRegistered(registration_data.desc);
+  }
 
   return std::make_pair(std::move(registration_data.desc), std::move(callback));
 }
@@ -466,13 +478,13 @@ Status TSManager::MarkUnresponsiveTServers(const LeaderEpoch& epoch) {
     std::vector<TSDescriptor*> updated_descs;
     std::vector<TSDescriptor::WriteLock> cow_locks;
     // Only a state change is visible to tservers; a lease-only change is not stamped.
-    std::vector<TSDescriptor*> newly_unresponsive_descs;
+    std::vector<TSDescriptorPtr> newly_unresponsive_descs;
     for (const auto& [id, desc] : servers_by_id_) {
       const bool was_live = desc->IsLive();
       auto lock_opt = desc->MaybeUpdateLiveness(current_time, ysql_db_pin_index_);
       if (lock_opt) {
         if (was_live && !(*lock_opt)->IsLive()) {
-          newly_unresponsive_descs.push_back(desc.get());
+          newly_unresponsive_descs.push_back(desc);
         }
         updated_descs.push_back(desc.get());
         cow_locks.push_back(std::move(lock_opt).value());
@@ -482,8 +494,11 @@ Status TSManager::MarkUnresponsiveTServers(const LeaderEpoch& epoch) {
     for (auto& l : cow_locks) {
       l.Commit();
     }
-    for (auto* desc : newly_unresponsive_descs) {
+    for (const auto& desc : newly_unresponsive_descs) {
       StampTServerListChange(*desc);
+      if (cluster_balancer_queue_) {
+        cluster_balancer_queue_->TServerDead(desc);
+      }
     }
   }
   return Status::OK();
@@ -507,6 +522,14 @@ Status TSManager::RunLoader(
   MutexLock l_reg(registration_lock_);
   std::lock_guard l_map(map_lock_);
   servers_by_id_ = loader->TakeMap();
+  if (cluster_balancer_queue_) {
+    cluster_balancer_queue_->TServersReset();
+    for (const auto& [_, desc] : servers_by_id_) {
+      if (!desc->IsReplaced()) {
+        cluster_balancer_queue_->TServerRegistered(desc);
+      }
+    }
+  }
   if (servers_by_id_.size() >= ts_count_callback_min_count_ && ts_count_callback_) {
     state.AddPostLoadTask(
         std::move(ts_count_callback_), "Callback run at minimum number of tservers");
@@ -581,6 +604,9 @@ Status TSManager::RemoveTabletServer(
   {
     std::lock_guard map_l(map_lock_);
     servers_by_id_.erase(desc->id());
+  }
+  if (cluster_balancer_queue_) {
+    cluster_balancer_queue_->TServerRemoved(desc);
   }
   StampTServerListChange(*desc);
   return Status::OK();

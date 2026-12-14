@@ -488,24 +488,23 @@ string TabletInfo::ToString() const {
                 (table_ != nullptr ? table_->ToString() : "MISSING"));
 }
 
-void TabletInfo::RegisterLeaderStepDownFailure(const TabletServerId& dest_leader,
-                                               MonoDelta time_since_stepdown_failure) {
+MonoTime TabletInfo::RegisterLeaderStepDownFailure(const TabletServerId& dest_leader,
+                                                   MonoDelta time_since_stepdown_failure) {
+  const auto failure_time = MonoTime::Now() - time_since_stepdown_failure;
   std::lock_guard l(lock_);
-  leader_stepdown_failure_times_[dest_leader] = MonoTime::Now() - time_since_stepdown_failure;
+  leader_stepdown_failure_times_[dest_leader] = failure_time;
+  return failure_time;
 }
 
-void TabletInfo::GetLeaderStepDownFailureTimes(MonoTime forget_failures_before,
-                                               LeaderStepDownFailureTimes* dest) {
+bool TabletInfo::EraseLeaderStepDownFailure(const TabletServerId& dest_leader,
+                                            MonoTime failure_time) {
   std::lock_guard l(lock_);
-  for (auto iter = leader_stepdown_failure_times_.begin();
-       iter != leader_stepdown_failure_times_.end(); ) {
-    if (iter->second < forget_failures_before) {
-      iter = leader_stepdown_failure_times_.erase(iter);
-    } else {
-      iter++;
-    }
+  auto it = leader_stepdown_failure_times_.find(dest_leader);
+  if (it == leader_stepdown_failure_times_.end() || it->second != failure_time) {
+    return false;
   }
-  *dest = leader_stepdown_failure_times_;
+  leader_stepdown_failure_times_.erase(it);
+  return true;
 }
 
 bool TabletInfo::UpdateReplicaFullCompactionStatus(

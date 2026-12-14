@@ -117,6 +117,7 @@ Status MasterClusterHandler::SetClusterConfig(
 
   auto old_leader_blacklist = ToBlacklistSet(
       GetBlacklist(l->pb, /*blacklist_leader=*/true));
+  const ReplicationInfoPB old_replication_info = l->pb.replication_info();
 
   l.mutable_data()->pb.CopyFrom(config);
   // Bump the config version, to indicate an update.
@@ -129,6 +130,10 @@ Status MasterClusterHandler::SetClusterConfig(
   RETURN_NOT_OK(catalog_manager_->sys_catalog()->Upsert(epoch.leader_term, cluster_config.get()));
 
   l.Commit();
+  catalog_manager_->cluster_balancer_queue().BlacklistsChanged(
+      config.server_blacklist(), config.leader_blacklist());
+  catalog_manager_->cluster_balancer_queue().ReplicationInfoChanged(
+      &old_replication_info, config.replication_info());
 
   auto new_leader_blacklist = ToBlacklistSet(
       GetBlacklist(config, /*blacklist_leader=*/true));
@@ -188,8 +193,10 @@ Status MasterClusterHandler::SetPreferredZones(
   auto cluster_config = catalog_manager_->ClusterConfig();
   auto l = cluster_config->LockForWrite();
   auto replication_info = l.mutable_data()->pb.mutable_replication_info();
+  const ReplicationInfoPB old_replication_info = *replication_info;
 
   RETURN_NOT_OK(CatalogManagerUtil::SetPreferredZones(req, replication_info));
+  const ReplicationInfoPB new_replication_info = *replication_info;
 
   l.mutable_data()->pb.set_version(l.mutable_data()->pb.version() + 1);
 
@@ -201,6 +208,8 @@ Status MasterClusterHandler::SetPreferredZones(
   }
 
   l.Commit();
+  catalog_manager_->cluster_balancer_queue().ReplicationInfoChanged(
+      &old_replication_info, new_replication_info);
 
   return Status::OK();
 }

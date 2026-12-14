@@ -184,7 +184,7 @@ std::string TSDescriptor::placement_id() const {
 
 Status TSDescriptor::UpdateFromHeartbeat(
     const TSHeartbeatRequestPB& req, const TSDescriptor::WriteLock& lock,
-    YsqlDbPinIndex& pin_index) {
+    YsqlDbPinIndex& pin_index, bool* faulty_drive_changed) {
   DCHECK_GE(req.num_live_tablets(), 0);
   DCHECK_GE(req.leader_count(), 0);
   if (lock->pb.state() == SysTabletServerEntryPB::REMOVED) {
@@ -219,6 +219,9 @@ Status TSDescriptor::UpdateFromHeartbeat(
       }
     }
     if (req.has_faulty_drive()) {
+      if (faulty_drive_changed) {
+        *faulty_drive_changed = has_faulty_drive_ != req.faulty_drive();
+      }
       has_faulty_drive_ = req.faulty_drive();
     }
 
@@ -488,8 +491,17 @@ bool TSDescriptor::IsAcceptingLeaderLoad(const ReplicationInfoPB& replication_in
   return false;
 }
 
-void TSDescriptor::UpdateMetrics(const TServerMetricsPB& metrics) {
+bool TSDescriptor::UpdateMetrics(
+    const TServerMetricsPB& metrics, uint64_t* disk_used_bytes, uint64_t* disk_capacity_bytes) {
   std::lock_guard l(mutex_);
+  uint64_t old_used = 0;
+  uint64_t old_capacity = 0;
+  for (const auto& [_, path_metrics] : ts_metrics_.path_metrics) {
+    old_used += path_metrics.used_space;
+    old_capacity += path_metrics.total_space;
+  }
+  uint64_t new_used = 0;
+  uint64_t new_capacity = 0;
   ts_metrics_.total_memory_usage = metrics.total_ram_usage();
   ts_metrics_.total_sst_file_size = metrics.total_sst_file_size();
   ts_metrics_.uncompressed_sst_file_size = metrics.uncompressed_sst_file_size();
@@ -506,6 +518,18 @@ void TSDescriptor::UpdateMetrics(const TServerMetricsPB& metrics) {
     };
   }
   ts_metrics_.disable_tablet_split_if_default_ttl = metrics.disable_tablet_split_if_default_ttl();
+  // Sum the stored paths: a path id that comes twice in the request is stored once.
+  for (const auto& [_, path_metrics] : ts_metrics_.path_metrics) {
+    new_used += path_metrics.used_space;
+    new_capacity += path_metrics.total_space;
+  }
+  if (disk_used_bytes) {
+    *disk_used_bytes = new_used;
+  }
+  if (disk_capacity_bytes) {
+    *disk_capacity_bytes = new_capacity;
+  }
+  return new_used != old_used || new_capacity != old_capacity;
 }
 
 void TSDescriptor::GetMetrics(TServerMetricsPB* metrics) {

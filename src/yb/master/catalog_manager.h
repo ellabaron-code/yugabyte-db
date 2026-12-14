@@ -56,6 +56,7 @@
 #include "yb/master/master_dcl.fwd.h"
 #include "yb/master/master_ddl.fwd.h"
 #include "yb/master/master_encryption.fwd.h"
+#include "yb/master/cluster_balancer_queue.h"
 #include "yb/master/master_fwd.h"
 #include "yb/master/master_heartbeat.fwd.h"
 #include "yb/master/pg_catalog_versions_cache.h"
@@ -1005,6 +1006,12 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   ClusterLoadBalancer* cluster_balancer() override { return load_balance_policy_.get(); }
 
+  ClusterBalancerQueue& cluster_balancer_queue() { return cluster_balancer_queue_; }
+
+  // Queues the committed state of the tablet for the cluster balancer. Call it after each commit
+  // that changes the state, the hide time or the split children of a tablet.
+  void QueueTabletStateForBalancer(const TabletInfo& tablet);
+
   // This never returns nullptr.
   XClusterManagerIf* GetXClusterManager() override;
   // This never returns nullptr.
@@ -1477,6 +1484,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   Result<std::optional<TablespaceId>> GetTablespaceForTable(
       const scoped_refptr<TableInfo>& table) const override;
+
+  void TEST_SetTablespaceManager(std::shared_ptr<YsqlTablespaceManager> tablespace_manager);
 
   void CheckTableDeleted(const TableInfoPtr& table, const LeaderEpoch& epoch) override;
 
@@ -2112,7 +2121,9 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   int64_t GetNumRelevantReplicas(const BlacklistPB& state, bool leaders_only);
 
   std::shared_ptr<YsqlTablespaceManager> GetTablespaceManager() const;
-  void TEST_SetTablespaceManager(std::shared_ptr<YsqlTablespaceManager> tablespace_manager);
+
+  // Replaces tablespace_manager_ and tells the cluster balancer.
+  void SetTablespaceManager(std::shared_ptr<YsqlTablespaceManager> tablespace_manager);
 
   Result<std::map<std::string, KeyRange>> GetTableKeyRanges(const TableId& table_id);
 
@@ -2927,6 +2938,9 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   std::unique_ptr<CatalogManagerBgTasks> background_tasks_;
   std::unique_ptr<CatalogManagerCdcBgTasks> cdc_background_tasks_;
   std::unique_ptr<ClusterBalancerBgTask> cluster_balancer_task_;
+  // Lives as long as the catalog manager, so that a change can be added at any time. Its
+  // processing thread runs while the background tasks are enabled.
+  ClusterBalancerQueue cluster_balancer_queue_;
 
   // Background threadpool, newer features use this (instead of the Background thread)
   // to execute time-lenient catalog manager tasks.

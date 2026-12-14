@@ -87,7 +87,7 @@ void ClusterBalancerBgTask::RunOnceAsLeader(const LeaderEpoch& epoch) {
     return;
   }
   auto start = CoarseMonoClock::Now();
-  catalog_manager_->load_balance_policy_->RunClusterBalancer(epoch);
+  catalog_manager_->load_balance_policy_->RunClusterBalancerPass(epoch);
   cluster_balancer_duration_->Increment(ToMilliseconds(CoarseMonoClock::now() - start));
 }
 

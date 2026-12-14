@@ -415,7 +415,7 @@ class PgTablespacesTest : public GeoTransactionsTestBase {
 TEST_F(PgTablespacesTest, TestPreferredZone) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_force_global_transactions) = false;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_auto_create_local_transaction_tables) = true;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_tables_use_preferred_zones) = true;
+  ASSERT_OK(SET_FLAG(transaction_tables_use_preferred_zones, true));
 
   // Create tablespaces and tables.
   auto conn = ASSERT_RESULT(Connect());
@@ -503,7 +503,7 @@ TEST_F(PgTablespacesTest, TestPreferredZone) {
 TEST_F(PgTablespacesTest, TestAlterTableMajority) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_force_global_transactions) = false;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_auto_create_local_transaction_tables) = true;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_tables_use_preferred_zones) = true;
+  ASSERT_OK(SET_FLAG(transaction_tables_use_preferred_zones, true));
 
   // Create table, index, and matview.
   auto conn = ASSERT_RESULT(Connect());
@@ -558,7 +558,7 @@ TEST_F(PgTablespacesTest, TestAlterTableMajority) {
 TEST_F(PgTablespacesTest, TestAlterTableScaling) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_force_global_transactions) = false;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_auto_create_local_transaction_tables) = true;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_tables_use_preferred_zones) = true;
+  ASSERT_OK(SET_FLAG(transaction_tables_use_preferred_zones, true));
 
   // Create table, index, and matview.
   auto conn = ASSERT_RESULT(Connect());

@@ -46,10 +46,7 @@ class LoadBalancerMockedBase : public YBTest {
         affinitized_zones_(cb_.affinitized_zones_),
         tablet_map_(cb_.tablet_map_),
         tables_(cb_.tables_),
-        replication_info_(cb_.replication_info_),
-        pending_add_replica_tasks_(cb_.pending_add_replica_tasks_),
-        pending_remove_replica_tasks_(cb_.pending_remove_replica_tasks_),
-        pending_stepdown_leader_tasks_(cb_.pending_stepdown_leader_tasks_) {}
+        replication_info_(cb_.replication_info_) {}
 
   void SetUp() override {
     YBTest::SetUp();
@@ -81,14 +78,10 @@ class LoadBalancerMockedBase : public YBTest {
   Result<PendingTasks> ResetLoadBalancerAndAnalyzeTablets() NO_THREAD_SAFETY_ANALYSIS  {
     ResetLoadBalancerState();
 
-    cb_.GetAllDescriptors(&cb_.global_state_->ts_descs_);
-    cb_.SetBlacklistAndPendingDeleteTS();
-
     const auto& table = tables_.FindTableOrNull(cur_table_uuid_);
+    StartTable(table);
     const auto replication_info = cb_.GetTableReplicationInfo(table);
     RETURN_NOT_OK(cb_.PopulateReplicationInfo(table, replication_info));
-
-    cb_.InitializeTSDescriptors();
 
     int adds = 0;
     int removes = 0;
@@ -99,21 +92,77 @@ class LoadBalancerMockedBase : public YBTest {
     return PendingTasks { adds, removes, stepdowns };
   }
 
+  // The tests give pending tasks to the balancer only through these two functions.
+  void AddPendingTask(
+      ClusterBalancerTaskType task_type, const TabletId& tablet_id, const TabletServerId& ts_uuid) {
+    switch (task_type) {
+      case ClusterBalancerTaskType::kAddReplica:
+        cb_.pending_add_replica_tasks_[tablet_id] = ts_uuid;
+        return;
+      case ClusterBalancerTaskType::kRemoveReplica:
+        cb_.pending_remove_replica_tasks_[tablet_id] = ts_uuid;
+        return;
+      case ClusterBalancerTaskType::kStepDownLeader:
+        cb_.pending_stepdown_leader_tasks_[tablet_id] = ts_uuid;
+        return;
+      case ClusterBalancerTaskType::kAlterTabletTier:
+        cb_.pending_tier_migration_tasks_[tablet_id].insert(ts_uuid);
+        return;
+    }
+    FATAL_INVALID_ENUM_VALUE(ClusterBalancerTaskType, task_type);
+  }
+
+  void ClearPendingTasks(ClusterBalancerTaskType task_type) {
+    switch (task_type) {
+      case ClusterBalancerTaskType::kAddReplica:
+        cb_.pending_add_replica_tasks_.clear();
+        return;
+      case ClusterBalancerTaskType::kRemoveReplica:
+        cb_.pending_remove_replica_tasks_.clear();
+        return;
+      case ClusterBalancerTaskType::kStepDownLeader:
+        cb_.pending_stepdown_leader_tasks_.clear();
+        return;
+      case ClusterBalancerTaskType::kAlterTabletTier:
+        cb_.pending_tier_migration_tasks_.clear();
+        return;
+    }
+    FATAL_INVALID_ENUM_VALUE(ClusterBalancerTaskType, task_type);
+  }
+
   void ResetLoadBalancerState() {
-    cb_.global_state_ = std::make_unique<GlobalLoadState>();
-    cb_.ResetTableStatePtr(cur_table_uuid_, nullptr);
+    cb_.ResetKeptState(cur_table_uuid_);
+  }
+
+  // The table's data goes through the handlers of the queue. Then the steps of a run before it
+  // analyzes the table.
+  void StartTable(const TableInfoPtr& table) NO_THREAD_SAFETY_ANALYSIS {
+    cb_.ApplyTableData(table);
+    // The kept global state of a real balancer still has the records of the AlterTabletTier
+    // requests it sent.
+    for (const auto& [key, awaiting] : cb_.tier_migrations_awaiting_report_) {
+      if (awaiting.table_id != table->id()) {
+        continue;
+      }
+      const auto slash = key.find('/');
+      cb_.global_state_->SetTierMigrationSource(
+          key.substr(0, slash), key.substr(slash + 1), GlobalLoadState::kTierAwaitingReport,
+          true /* on */);
+    }
+    cb_.ResetTableStatePtr(table->id(), nullptr);
+    cb_.global_state_->pass_placement_uuid_ = cb_.options_.placement_uuid;
+    cb_.global_state_->SetTableCounted(table->id(), true);
   }
 
   // Analyzes `table` into the same global state as the current table, so the global load and
   // leader counts cover both, then points the balancer back at the current table.
   Status AnalyzeAdditionalTable(const TableInfoPtr& table) NO_THREAD_SAFETY_ANALYSIS {
-    cb_.ResetTableStatePtr(table->id(), nullptr);
+    StartTable(table);
     RETURN_NOT_OK(cb_.PopulateReplicationInfo(table, cb_.GetTableReplicationInfo(table)));
-    cb_.InitializeTSDescriptors();
     int adds = 0, removes = 0, stepdowns = 0;
     RETURN_NOT_OK(cb_.CountPendingTasks(table, &adds, &removes, &stepdowns));
     RETURN_NOT_OK(cb_.AnalyzeTablets(table));
-    cb_.state_ = cb_.per_table_states_[cur_table_uuid_].get();
+    cb_.state_ = cb_.per_table_states()[cur_table_uuid_].get();
     return Status::OK();
   }
 
@@ -524,9 +573,6 @@ class LoadBalancerMockedBase : public YBTest {
   TabletInfoMap& tablet_map_;
   TableIndex& tables_;
   ReplicationInfoPB& replication_info_;
-  TabletToTabletServerMap& pending_add_replica_tasks_;
-  TabletToTabletServerMap& pending_remove_replica_tasks_;
-  TabletToTabletServerMap& pending_stepdown_leader_tasks_;
 };
 
 } // namespace master

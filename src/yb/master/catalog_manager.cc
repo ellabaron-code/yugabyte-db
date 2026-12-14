@@ -269,6 +269,7 @@ DECLARE_int32(catalog_manager_bg_task_wait_ms);
 
 DECLARE_bool(enable_qos);
 DECLARE_bool(enable_tiered_storage);
+DECLARE_bool(load_balancer_drive_aware);
 DEFINE_RUNTIME_int32(qos_max_db_count, 0,
     "Maximum number of YSQL databases allowed per cluster when QoS is enabled "
     "(enable_qos=true). CREATE DATABASE is rejected when the non-template database "
@@ -1196,6 +1197,8 @@ Status CatalogManager::Init() {
     state_ = kStarting;
   }
 
+  master_->ts_manager()->set_cluster_balancer_queue(&cluster_balancer_queue_);
+
   // Initialize the metrics emitted by the catalog manager.
   load_balance_policy_->InitMetrics();
 
@@ -1665,6 +1668,7 @@ Status CatalogManager::RunLoaders(SysCatalogLoadingState* state) {
 
   auto tablet_map_checkout = tablet_map_.CheckOut();
   tablet_map_checkout->clear();
+  cluster_balancer_queue_.BecameLeader();
   {
     std::lock_guard pending_lock(pending_tablets_mutex_);
     pending_tablets_.clear();
@@ -1923,6 +1927,7 @@ Status CatalogManager::PrepareDefaultClusterConfig(int64_t term) {
   // Write to sys_catalog and in memory.
   RETURN_NOT_OK(sys_catalog_->Upsert(term, cluster_config_.get()));
   l.Commit();
+  cluster_balancer_queue_.ReplicationInfoChanged(nullptr, ReplicationInfoPB());
 
   return Status::OK();
 }
@@ -2109,12 +2114,14 @@ Status CatalogManager::PrepareSysCatalogTable(const LeaderEpoch& epoch) {
 
     auto table_map_checkout = tables_.CheckOut();
     table_map_checkout->AddOrReplace(table);
+    cluster_balancer_queue_.TableAdded(table);
     sys_catalog_table = table;
     table_names_map_[{kSystemSchemaNamespaceId, kSysCatalogTableName}] = table;
     table->set_is_system();
 
     RETURN_NOT_OK(sys_catalog_->Upsert(epoch, table));
     table->mutable_metadata()->CommitMutation();
+    cluster_balancer_queue_.TableStateChanged(table);
   }
 
   // Prepare sys catalog tablet info.
@@ -2135,10 +2142,12 @@ Status CatalogManager::PrepareSysCatalogTable(const LeaderEpoch& epoch) {
     metadata.add_table_ids(sys_catalog_table->id());
 
     sys_catalog_table->set_is_system();
+    cluster_balancer_queue_.TableStateChanged(sys_catalog_table);
     RETURN_NOT_OK(sys_catalog_table->AddTablet(tablet));
 
     auto tablet_map_checkout = tablet_map_.CheckOut();
     (*tablet_map_checkout)[tablet->tablet_id()] = tablet;
+    cluster_balancer_queue_.TabletMapAdded(tablet);
     TrackNewTablet(tablet);
 
     RETURN_NOT_OK(sys_catalog_->Upsert(epoch, tablet));
@@ -2180,6 +2189,7 @@ Status CatalogManager::PrepareSystemTable(const TableName& table_name,
 
     // Mark the table as a system table.
     table->set_is_system();
+    cluster_balancer_queue_.TableStateChanged(table);
 
     auto persisted_schema = VERIFY_RESULT(table->GetSchema());
     if (!persisted_schema.Equals(schema)) {
@@ -2261,6 +2271,7 @@ Status CatalogManager::PrepareSystemTable(const TableName& table_name,
   // Commit the in-memory state.
   if (create_table) {
     table->mutable_metadata()->CommitMutation();
+    cluster_balancer_queue_.TableStateChanged(table);
   }
 
   for (const auto& tablet : tablets) {
@@ -2526,6 +2537,7 @@ void CatalogManager::CompleteShutdown() {
   if (cluster_balancer_task_) {
     cluster_balancer_task_->Shutdown();
   }
+  cluster_balancer_queue_.Shutdown();
   if (cdc_background_tasks_) {
     cdc_background_tasks_->Shutdown();
   }
@@ -2604,11 +2616,13 @@ Status CatalogManager::AbortTableCreation(TableInfo* table,
     for (const TabletId& tablet_id_to_erase : tablet_ids_to_erase) {
       CHECK_EQ(tablet_map_checkout->erase(tablet_id_to_erase), 1)
           << "Unable to erase tablet " << tablet_id_to_erase << " from tablet map.";
+      cluster_balancer_queue_.TabletMapErased(tablet_id_to_erase);
     }
     auto table_map_checkout = tables_.CheckOut();
     table_names_map_.erase({table_namespace_id, table_name});  // Not present if PGSQL table.
     CHECK_EQ(table_map_checkout->Erase(table_id), 1)
         << "Unable to erase table with id " << table_id << " from table ids map.";
+    cluster_balancer_queue_.TableErased(table_id);
   }
   if (IsYcqlTable(*table)) {
     // Don't process while holding on to mutex_ (#16109).
@@ -2683,10 +2697,17 @@ std::shared_ptr<YsqlTablespaceManager> CatalogManager::GetTablespaceManager() co
   return tablespace_manager_;
 }
 
-void CatalogManager::TEST_SetTablespaceManager(
+void CatalogManager::SetTablespaceManager(
     std::shared_ptr<YsqlTablespaceManager> tablespace_manager) {
   LockGuard lock(tablespace_mutex_);
   tablespace_manager_ = std::move(tablespace_manager);
+  // Under the mutex, so the cluster balancer gets the objects in the order they were set.
+  cluster_balancer_queue_.TablespacesChanged(tablespace_manager_);
+}
+
+void CatalogManager::TEST_SetTablespaceManager(
+    std::shared_ptr<YsqlTablespaceManager> tablespace_manager) {
+  SetTablespaceManager(std::move(tablespace_manager));
 }
 
 Result<std::optional<TablespaceId>> CatalogManager::GetTablespaceForTable(
@@ -2711,10 +2732,7 @@ Result<std::optional<ReplicationInfoPB>> CatalogManager::GetTablespaceReplicatio
   // fetched above. We do this instead of updating the tablespace_manager object in-place because
   // other clients may have a shared_ptr to it through 'GetTablespaceManager()'.
   tablespace_manager = tablespace_manager->CreateCloneWithTablespaceMap(tablespace_map);
-  {
-    LockGuard lock(tablespace_mutex_);
-    tablespace_manager_ = tablespace_manager;
-  }
+  SetTablespaceManager(tablespace_manager);
 
   return tablespace_manager->GetTablespaceReplicationInfo(tablespace_id);
 }
@@ -3153,11 +3171,8 @@ Status CatalogManager::DoRefreshTablespaceInfo(const LeaderEpoch& epoch) {
   }
 
   // Update tablespace_manager_.
-  {
-    LockGuard lock(tablespace_mutex_);
-    tablespace_manager_ = std::make_shared<YsqlTablespaceManager>(tablespace_info,
-                                                                  table_to_tablespace_map);
-  }
+  SetTablespaceManager(
+      std::make_shared<YsqlTablespaceManager>(tablespace_info, table_to_tablespace_map));
 
   if (table_to_tablespace_map) {
     // Durably record what pg_class just reported, so the mapping outlives the pg_class row.
@@ -3634,6 +3649,7 @@ class SplitScope {
 
   void Commit() {
     source_tablet_lock_.Commit();
+    catalog_.QueueTabletStateForBalancer(source_tablet_info_);
     for (auto& table : tables_ | std::views::reverse) {
       table.Commit();
     }
@@ -3861,6 +3877,7 @@ Status CatalogManager::DoSplitTablet(
     for (const auto& new_tablet : new_tablets) {
       TrackNewTablet(new_tablet);
       master_->tablet_split_manager().TrackTablet(new_tablet);
+      cluster_balancer_queue_.TabletMapAdded(new_tablet);
       (*tablet_map_checkout)[new_tablet->id()] = std::move(new_tablet);
     }
   }
@@ -4174,6 +4191,7 @@ Status CatalogManager::PersistDeleteTableOperation(
   TEST_SYNC_POINT("PersistDeleteTableOperation::BeforeCommit");
   for (auto* table : changed_tables) {
     table->Commit();
+    cluster_balancer_queue_.TableStateChanged(table->info);
     TEST_SYNC_POINT_CALLBACK("PersistDeleteTableOperation::TableCommitted", table->info.get());
   }
 
@@ -4458,6 +4476,7 @@ Status CatalogManager::CompleteCreateYsqlSysTable(
 
   // Commit the in-memory state.
   data.table->mutable_metadata()->CommitMutation();
+  cluster_balancer_queue_.TableStateChanged(data.table);
 
   // Verify Transaction gets committed, which occurs after table create finishes.
   if (data.req.has_transaction() && PREDICT_TRUE(FLAGS_enable_transactional_ddl_gc)) {
@@ -5509,6 +5528,7 @@ Status CatalogManager::CreateTable(const CreateTableRequestPB* orig_req,
     indexed_table.lock.Commit();
   }
   table->mutable_metadata()->CommitMutation();
+  cluster_balancer_queue_.TableStateChanged(table);
   if (IsIndex(req) && !commit_indexed_table_first) {
     indexed_table.lock.Commit();
   }
@@ -5727,6 +5747,7 @@ Result<TabletInfos> CatalogManager::CreateTabletsFromTable(const vector<Partitio
   auto tablet_map_checkout = tablet_map_.CheckOut();
   for (const TabletInfoPtr& tablet : tablets) {
     InsertOrDie(tablet_map_checkout.get_ptr(), tablet->tablet_id(), tablet);
+    cluster_balancer_queue_.TabletMapAdded(tablet);
     TrackNewTablet(tablet);
   }
 
@@ -5897,6 +5918,7 @@ Status CatalogManager::CreateTableInMemory(const CreateTableRequestPB& req,
 
   auto table_map_checkout = tables_.CheckOut();
   table_map_checkout->AddOrReplace(*table);
+  cluster_balancer_queue_.TableAdded(*table);
   // Do not add Postgres tables to the name map as the table name is not unique in a namespace.
   if (req.table_type() != PGSQL_TABLE_TYPE) {
     table_names_map_[{namespace_id, req.name()}] = *table;
@@ -8623,11 +8645,13 @@ void CatalogManager::CleanUpDeletedTables(const LeaderEpoch& epoch) {
     auto table_map_checkout = tables_.CheckOut();
     for (const auto table : tables_to_remove_from_map) {
       table_map_checkout->Erase(table->id());
+      cluster_balancer_queue_.TableErased(table->id());
     }
     auto tablet_map_checkout = tablet_map_.CheckOut();
     for (const auto& tablet_map : tablets_to_remove_from_map) {
       for (const auto& [tablet_id, _] : tablet_map) {
         tablet_map_checkout->erase(tablet_id);
+        cluster_balancer_queue_.TabletMapErased(tablet_id);
         deleted_tablets_.insert(tablet_id);
       }
     }
@@ -8714,6 +8738,7 @@ void CatalogManager::RemoveDeletedTabletsFromTables(const TabletInfos& candidate
     auto tablet_map_checkout = tablet_map_.CheckOut();
     for (auto& [tablet_id, split_parent] : tablets_to_erase) {
       tablet_map_checkout->erase(tablet_id);
+      cluster_balancer_queue_.TabletMapErased(tablet_id);
       deleted_tablets_.insert(tablet_id);
       // Lets a lookup for a deleted split parent still return its children, see
       // GetTabletInfoUnlocked and ReplaceSplitTabletsAndGetLocations.
@@ -9309,6 +9334,8 @@ Status CatalogManager::AlterTableWithBatchTracker(
   VLOG_WITH_FUNC(3) << "SysTablesEntryPB for " << table->id()
                     << " after the after table operation is: " << table_pb.DebugString();
   l.Commit();
+  // The replication info of the table can be different.
+  cluster_balancer_queue_.TableStateChanged(table);
 
   // The alter is committed. If a rename reserved a new name, that name is the table's live name
   // now, so dismiss the guard that would erase it. The dismissal must stay directly after the
@@ -10029,6 +10056,7 @@ void CatalogManager::NotifyPrepareDeleteTransactionTabletFinished(
     WARN_NOT_OK(sys_catalog_->Upsert(epoch, tablet.get()),
                 "Failed to set tablet state to DELETED");
     lock.Commit();
+    QueueTabletStateForBalancer(*tablet);
   }
 
   // Transaction tablets have no data, so don't try to delete data.
@@ -10045,6 +10073,7 @@ void CatalogManager::NotifyTabletDeleteFinished(
     LOG(WARNING) << "Unable to find tablet server " << tserver_uuid;
   } else {
     auto num_removed = ts_desc_result.get()->ClearPendingTabletDelete(tablet_id);
+    cluster_balancer_queue_.PendingDeleteCleared(tserver_uuid, tablet_id);
     if (num_removed == 0) {
       LOG(WARNING) << "Pending delete for tablet " << tablet_id << " in ts " << tserver_uuid
                    << " doesn't exist";
@@ -11334,6 +11363,7 @@ Status CatalogManager::DeleteYsqlDBTables(
     }
     // Cancel all table busywork and commit the DELETING change.
     l.Commit();
+    cluster_balancer_queue_.TableStateChanged(table);
 
     table->AbortTasks();
   }
@@ -12240,6 +12270,11 @@ Status CatalogManager::EnableBgTasks() {
   cluster_balancer_task_.reset(new ClusterBalancerBgTask(master_));
   RETURN_NOT_OK_PREPEND(cluster_balancer_task_->Init(),
                         "Failed to initialize the cluster balancer background task");
+  RETURN_NOT_OK_PREPEND(
+      cluster_balancer_queue_.Start([this](const ClusterBalancerItem& item) {
+        load_balance_policy_->ApplyQueueItem(item);
+      }, &master_->messenger()->scheduler()),
+      "Failed to start the cluster balancer queue thread");
 
   // Add bg thread to rebuild yql system partitions.
   refresh_yql_partitions_task_ = std::make_unique<rpc::ScheduledTaskTracker>();
@@ -12709,6 +12744,7 @@ Status CatalogManager::DeleteOrHideTabletsAndSendRequests(
   for (auto& tablet_data : tablets_data) {
     LOG(INFO) << (hide_only ? "Hid" : "Deleted") << " tablet " << tablet_data.tablet->tablet_id();
     tablet_data.lock.Commit();
+    QueueTabletStateForBalancer(*tablet_data.tablet);
     if (!hide_only) {
       tablet_data.tablet->StopCountingReplicaLoad();
     }
@@ -12808,12 +12844,23 @@ std::shared_ptr<AsyncDeleteReplica> CatalogManager::MakeDeleteReplicaTask(
 void CatalogManager::SetTabletReplicaLocations(
     const TabletInfoPtr& tablet, const std::shared_ptr<TabletReplicaMap>& replica_locations) {
   tablet->SetReplicaLocations(replica_locations);
+  cluster_balancer_queue_.TabletReplicasChanged(tablet->id(), tablet->GetReplicaLocations());
   tablet_locations_version_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void CatalogManager::QueueTabletStateForBalancer(const TabletInfo& tablet) {
+  auto table = tablet.table();
+  auto lock = tablet.LockForRead();
+  const auto& split_children = lock->pb.split_tablet_ids();
+  cluster_balancer_queue_.TabletStateChanged(
+      tablet.id(), table ? table->id() : TableId(), lock->is_running(), lock->is_hidden(),
+      std::vector<TabletId>(split_children.begin(), split_children.end()));
 }
 
 void CatalogManager::UpdateTabletReplicaLocations(
     const TabletInfoPtr& tablet, const std::string& ts_uuid, const TabletReplica& replica) {
   tablet->UpdateReplicaLocations(ts_uuid, replica);
+  cluster_balancer_queue_.TabletReplicasChanged(tablet->id(), tablet->GetReplicaLocations());
   tablet_locations_version_.fetch_add(1, std::memory_order_acq_rel);
 }
 
@@ -12824,6 +12871,10 @@ Result<std::shared_ptr<AsyncTryStepDown>> CatalogManager::ScheduleTryStepDownTas
   auto task = std::make_shared<AsyncTryStepDown>(
       master_, AsyncTaskPool(), tablet, cstate, change_config_ts_uuid, also_remove_replica, epoch,
       reason, new_leader_uuid);
+  // Queued before AddTask, so that the item of the removal is always after this one.
+  cluster_balancer_queue_.TaskAdded(
+      ClusterBalancerTaskType::kStepDownLeader, tablet->table()->id(), tablet->id(),
+      new_leader_uuid, task);
   tablet->table()->AddTask(task);
   RETURN_NOT_OK(ScheduleTask(task));
   return task;
@@ -12835,6 +12886,9 @@ Result<std::shared_ptr<AsyncRemoveServerTask>> CatalogManager::ScheduleRemoveSer
   // Check if the user wants the leader to be stepped down.
   auto task = std::make_shared<AsyncRemoveServerTask>(
       master_, AsyncTaskPool(), tablet, cstate, change_config_ts_uuid, epoch, reason);
+  cluster_balancer_queue_.TaskAdded(
+      ClusterBalancerTaskType::kRemoveReplica, tablet->table()->id(), tablet->id(),
+      change_config_ts_uuid, task);
   tablet->table()->AddTask(task);
   RETURN_NOT_OK(ScheduleTask(task));
   return task;
@@ -12846,6 +12900,9 @@ Result<std::shared_ptr<AsyncAddServerTask>> CatalogManager::ScheduleAddServerTas
     const std::string& reason) {
   auto task = std::make_shared<AsyncAddServerTask>(
       master_, AsyncTaskPool(), tablet, member_type, cstate, change_config_ts_uuid, epoch, reason);
+  cluster_balancer_queue_.TaskAdded(
+      ClusterBalancerTaskType::kAddReplica, tablet->table()->id(), tablet->id(),
+      change_config_ts_uuid, task);
   tablet->table()->AddTask(task);
   RETURN_NOT_OK(ScheduleTask(task));
   return task;
@@ -12856,6 +12913,9 @@ Result<std::shared_ptr<RetryingRpcTask>> CatalogManager::ScheduleAlterTabletTier
     const LeaderEpoch& epoch, const std::string& reason) {
   auto task = std::make_shared<AsyncAlterTabletTier>(
       master_, AsyncTaskPool(), tablet, ts_uuid, target_tier, epoch, reason);
+  cluster_balancer_queue_.TaskAdded(
+      ClusterBalancerTaskType::kAlterTabletTier, tablet->table()->id(), tablet->id(), ts_uuid,
+      task);
   tablet->table()->AddTask(task);
   RETURN_NOT_OK(ScheduleTask(task));
   return task;
@@ -13351,6 +13411,7 @@ Status CatalogManager::ProcessPendingAssignmentsPerTable(
     auto tablet_map_checkout = tablet_map_.CheckOut();
     for (const auto& replacement : new_tablets) {
       (*tablet_map_checkout)[replacement->tablet_id()] = replacement;
+      cluster_balancer_queue_.TabletMapAdded(replacement);
       TrackNewTablet(replacement);
     }
   }
@@ -14452,6 +14513,7 @@ Status CatalogManager::GoIntoShellMode() {
   if (cluster_balancer_task) {
     cluster_balancer_task->Shutdown();
   }
+  cluster_balancer_queue_.Shutdown();
   if (cdc_background_tasks) {
     cdc_background_tasks->Shutdown();
   }
@@ -15746,6 +15808,7 @@ void CatalogManager::MarkTabletAsHiddenPostReload(TabletId tablet_id, const Lead
       sys_catalog_->Upsert(epoch, *tablet),
       Format("Failed to upsert tablet info with id: $0 into sys catalog.", tablet_id));
   l.Commit();
+  QueueTabletStateForBalancer(**tablet);
   LockGuard lock(mutex_);
   hidden_tablets_.push_back(*tablet);
 }
@@ -16068,6 +16131,42 @@ Status CatalogManager::RegisterFlagCallbacks() {
   if (!flag_callbacks_.empty()) {
     return Status::OK();
   }
+  flag_callbacks_.emplace_back(VERIFY_RESULT(RegisterFlagUpdateCallback(
+      &FLAGS_load_balancer_drive_aware,
+      Format(
+          "CatalogManager($0): Queue the new load_balancer_drive_aware value for the cluster "
+          "balancer.",
+          static_cast<void*>(this)),
+      [this] {
+        cluster_balancer_queue_.DriveAwareChanged(FLAGS_load_balancer_drive_aware);
+      })));
+  flag_callbacks_.emplace_back(VERIFY_RESULT(RegisterFlagUpdateCallback(
+      &FLAGS_transaction_tables_use_preferred_zones,
+      Format(
+          "CatalogManager($0): Queue the new transaction_tables_use_preferred_zones value for the "
+          "cluster balancer.",
+          static_cast<void*>(this)),
+      [this] {
+        cluster_balancer_queue_.TransactionTablesUsePreferredZonesChanged(
+            FLAGS_transaction_tables_use_preferred_zones);
+      })));
+  flag_callbacks_.emplace_back(VERIFY_RESULT(RegisterFlagUpdateCallback(
+      &FLAGS_replication_factor,
+      Format(
+          "CatalogManager($0): Queue the change of replication_factor for the cluster balancer.",
+          static_cast<void*>(this)),
+      [this] { cluster_balancer_queue_.ReplicationFactorChanged(); })));
+  flag_callbacks_.emplace_back(VERIFY_RESULT(RegisterFlagUpdateCallback(
+      &FLAGS_enable_ysql_tablespaces_for_placement,
+      Format(
+          "CatalogManager($0): Queue the change of enable_ysql_tablespaces_for_placement for the "
+          "cluster balancer.",
+          static_cast<void*>(this)),
+      [this] {
+        // The cluster balancer sets the placement of every table again.
+        yb::SharedLock lock(tablespace_mutex_);
+        cluster_balancer_queue_.TablespacesChanged(tablespace_manager_);
+      })));
   flag_callbacks_.emplace_back(VERIFY_RESULT(RegisterFlagUpdateCallback(
       &FLAGS_enable_tablespace_based_transaction_placement,
       Format(

@@ -53,14 +53,19 @@ class LoadBalancerMockedTest : public LoadBalancerMockedBase {
   }
 
   std::set<TabletServerId> TServersInSortedLoad() {
-    const auto& sorted_load = cb_.GetTableState(kTableId)->sorted_load_;
-    return {sorted_load.begin(), sorted_load.end()};
+    std::set<TabletServerId> result;
+    for (const auto& entry : cb_.GetTableState(kTableId)->sorted_load_) {
+      result.insert(entry.ts_uuid);
+    }
+    return result;
   }
 
   std::set<TabletServerId> TServersInSortedLeaderLoad() {
     std::set<TabletServerId> result;
     for (const auto& leader_set : cb_.GetTableState(kTableId)->sorted_leader_load_) {
-      result.insert(leader_set.begin(), leader_set.end());
+      for (const auto& entry : leader_set) {
+        result.insert(entry.ts_uuid);
+      }
     }
     return result;
   }
@@ -97,7 +102,7 @@ TEST_F(LoadBalancerMockedTest, TestPendingStepdown) {
   }
 
   // Add a pending stepdown for one of the tablets.
-  pending_stepdown_leader_tasks_[tablet_id] = new_leader_ts;
+  AddPendingTask(ClusterBalancerTaskType::kStepDownLeader, tablet_id, new_leader_ts);
 
   auto pending_tasks = ASSERT_RESULT(ResetLoadBalancerAndAnalyzeTablets());
   ASSERT_EQ(pending_tasks.stepdowns, 1);
@@ -268,19 +273,19 @@ TEST_F(LoadBalancerMockedTest, TestOverReplication) {
 
   // Add all tablets to the list of tablets with a pending add operation and verify that calling
   // HandleAddReplicas fails because all the tablets have a pending add operation.
-  pending_add_replica_tasks_.clear();
+  ClearPendingTasks(ClusterBalancerTaskType::kAddReplica);
   for (const auto& tablet : tablets_) {
-    pending_add_replica_tasks_[tablet->id()] = "1111";
+    AddPendingTask(ClusterBalancerTaskType::kAddReplica, tablet->id(), "1111");
   }
 
   auto pending_tasks = ASSERT_RESULT(ResetLoadBalancerAndAnalyzeTablets());
-  ASSERT_EQ(pending_tasks.adds, pending_add_replica_tasks_.size());
+  ASSERT_EQ(pending_tasks.adds, tablets_.size());
 
   std::string placeholder, tablet_id;
   ASSERT_NOK(TestAddLoad(tablet_id, placeholder, placeholder));
 
-  // Clear pending_add_replica_tasks_ and reset the state of ClusterLoadBalancer.
-  pending_add_replica_tasks_.clear();
+  // Clear the pending adds and reset the state of ClusterLoadBalancer.
+  ClearPendingTasks(ClusterBalancerTaskType::kAddReplica);
   ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
 
   // Check that if adding replicas, we'll notice the wrong placement and adjust it.
@@ -292,16 +297,16 @@ TEST_F(LoadBalancerMockedTest, TestOverReplication) {
 
   // Add all tablets to the list of tablets with a pending remove operation and verify that
   // calling HandleRemoveReplicas fails because all the tablets have a pending remove operation.
-  pending_remove_replica_tasks_.clear();
+  ClearPendingTasks(ClusterBalancerTaskType::kRemoveReplica);
   for (const auto& tablet : tablets_) {
-    pending_remove_replica_tasks_[tablet->id()] = "1111";
+    AddPendingTask(ClusterBalancerTaskType::kRemoveReplica, tablet->id(), "1111");
   }
   pending_tasks = ASSERT_RESULT(ResetLoadBalancerAndAnalyzeTablets());
-  ASSERT_EQ(pending_tasks.removes, pending_remove_replica_tasks_.size());
+  ASSERT_EQ(pending_tasks.removes, tablets_.size());
   ASSERT_FALSE(ASSERT_RESULT(HandleRemoveReplicas(&tablet_id, &placeholder)));
 
-  // Clear pending_remove_replica_tasks_ and reset the state of ClusterLoadBalancer.
-  pending_remove_replica_tasks_.clear();
+  // Clear the pending removals and reset the state of ClusterLoadBalancer.
+  ClearPendingTasks(ClusterBalancerTaskType::kRemoveReplica);
   ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
 
   // Check that removing replicas, we take out the wrong placement one first.
@@ -2071,7 +2076,7 @@ TEST_F(LoadBalancerTierMigrationTest, PendingTaskCountsAsInFlight) {
   PrepareTieredState();
   const auto& tablet_id = tablets_[0]->tablet_id();
   const auto& ts_uuid = ts_descs_[0]->permanent_uuid();
-  cb_.pending_tier_migration_tasks_[tablet_id].insert(ts_uuid);
+  AddPendingTask(ClusterBalancerTaskType::kAlterTabletTier, tablet_id, ts_uuid);
   ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
   ASSERT_EQ(TotalTierMigrationsInFlight(), 1);
   ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), total_num_tablets_ - 1);
@@ -2102,14 +2107,14 @@ TEST_F(LoadBalancerTierMigrationTest, SentReplicaWaitsForItsReport) {
   const auto& ts_uuid = ts_descs_[0]->permanent_uuid();
   SetReplicaTier(tablets_[0].get(), ts_uuid, "ssd", "hdd",
                  tserver::TierMigrationStatusPB::IN_PROGRESS);
-  cb_.pending_tier_migration_tasks_[tablet_id].insert(ts_uuid);
+  AddPendingTask(ClusterBalancerTaskType::kAlterTabletTier, tablet_id, ts_uuid);
   ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
   ASSERT_EQ(TotalTierMigrationsInFlight(), total_num_tablets_);
   ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), 0);
   ASSERT_EQ(TierMigrationsAwaitingReport(), total_num_tablets_ - 1);
 
   // The other records outlive the task deadline: their replicas are told again.
-  cb_.pending_tier_migration_tasks_.clear();
+  ClearPendingTasks(ClusterBalancerTaskType::kAlterTabletTier);
   cb_.TEST_ExpireTierMigrationsAwaitingReport();
   ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
   ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), total_num_tablets_ - 1);
@@ -2282,7 +2287,7 @@ TEST_F(LoadBalancerTierMigrationTest, ReplicaPendingRemovalIsNotMigrated) {
   PrepareTieredState();
   const auto& tablet_id = tablets_[0]->tablet_id();
   const auto& ts_uuid = ts_descs_[0]->permanent_uuid();
-  cb_.pending_remove_replica_tasks_[tablet_id] = ts_uuid;
+  AddPendingTask(ClusterBalancerTaskType::kRemoveReplica, tablet_id, ts_uuid);
   ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
   ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), total_num_tablets_ - 1);
   for (const auto& sent : cb_.tier_migrations_sent_) {

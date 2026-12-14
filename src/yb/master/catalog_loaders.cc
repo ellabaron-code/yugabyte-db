@@ -116,6 +116,7 @@ Status TableLoader::Visit(const TableId& table_id, const SysTablesEntryPB& metad
   // add Postgres tables to the name map as the table name is not unique in a namespace.
   auto table_map_checkout = catalog_manager_->tables_.CheckOut();
   table_map_checkout->AddOrReplace(table);
+  catalog_manager_->cluster_balancer_queue().TableAdded(table);
   if (!table_lock->started_deleting() && !table_lock->started_hiding()) {
     if (table_lock->table_type() != PGSQL_TABLE_TYPE) {
       catalog_manager_->table_names_map_[{table_lock->namespace_id(), table_lock->name()}] = table;
@@ -152,6 +153,7 @@ Status TableLoader::Visit(const TableId& table_id, const SysTablesEntryPB& metad
     catalog_manager_->TrackTableBeingRemoved(table);
   }
   table_lock.Commit();
+  catalog_manager_->cluster_balancer_queue().TableStateChanged(table);
   catalog_manager_->HandleNewTableId(table->id());
 
   // Tables created/altered as part of a transaction should check transaction status to figure out
@@ -261,6 +263,7 @@ Status TabletLoader::Visit(const TabletId& tablet_id, const SysTabletsEntryPB& m
       return STATUS_FORMAT(
           IllegalState, "Loaded tablet already in tablet map: $0", tablet->tablet_id());
     }
+    catalog_manager_->cluster_balancer_queue().TabletMapAdded(tablet);
     // The first pass of the background task drops the ones that are running.
     catalog_manager_->TrackNewTablet(tablet);
 
@@ -347,6 +350,7 @@ Status TabletLoader::Visit(const TabletId& tablet_id, const SysTabletsEntryPB& m
         // sys_catalog tablet once and can mark in memory all the relevant tables.
         if (tablet_id == kSysCatalogTabletId) {
           table->set_is_system();
+          catalog_manager_->cluster_balancer_queue().TableStateChanged(table);
         }
         RETURN_NOT_OK_PREPEND(table->AddTablet(tablet), "TabletInfo object freed during load");
       }
@@ -403,6 +407,7 @@ Status TabletLoader::Visit(const TabletId& tablet_id, const SysTabletsEntryPB& m
     }
 
     l.Commit();
+    catalog_manager_->QueueTabletStateForBalancer(*tablet);
   }
 
   if (needs_async_write_to_sys_catalog) {
@@ -719,6 +724,10 @@ Status ClusterConfigLoader::Visit(
     std::atomic_store(&catalog_manager_->cluster_config_, config);
     l.Commit();
   }
+  catalog_manager_->cluster_balancer_queue().BlacklistsChanged(
+      metadata.server_blacklist(), metadata.leader_blacklist());
+  catalog_manager_->cluster_balancer_queue().ReplicationInfoChanged(
+      nullptr, metadata.replication_info());
 
   return Status::OK();
 }

@@ -740,7 +740,7 @@ TEST_F(GeoTransactionsTest, TestTransactionTableDeletionRemoteAbort) {
 TEST_F(GeoTransactionsTest, YB_DISABLE_TEST_IN_TSAN(TestPreferredZone)) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_force_global_transactions) = false;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_auto_create_local_transaction_tables) = true;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_tables_use_preferred_zones) = true;
+  ASSERT_OK(SET_FLAG(transaction_tables_use_preferred_zones, true));
 
   // Create tablespaces and tables.
   auto conn = ASSERT_RESULT(Connect());

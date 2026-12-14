@@ -394,13 +394,13 @@ class TabletInfo : public MetadataCowWrapper<PersistentTabletInfo> {
   // the stepdown failure, in case it happened in the past (e.g. we talked to a tablet server and
   // it told us that it previously tried to step down in favor of this server and that server lost
   // the election).
-  void RegisterLeaderStepDownFailure(const TabletServerId& intended_leader,
-                                     MonoDelta time_since_stepdown_failure);
+  // Returns the time of the failure.
+  MonoTime RegisterLeaderStepDownFailure(const TabletServerId& intended_leader,
+                                         MonoDelta time_since_stepdown_failure);
 
-  // Retrieves a map of recent leader step-down failures. At the same time, forgets about step-down
-  // failures that happened before a certain point in time.
-  void GetLeaderStepDownFailureTimes(MonoTime forget_failures_before,
-                                     LeaderStepDownFailureTimes* dest);
+  // Erases the failure of `intended_leader` if it is still the one of `failure_time`. Returns
+  // true if it erased the failure.
+  bool EraseLeaderStepDownFailure(const TabletServerId& intended_leader, MonoTime failure_time);
 
   Status CheckRunning() const;
 

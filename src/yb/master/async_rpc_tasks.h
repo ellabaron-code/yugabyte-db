@@ -468,6 +468,9 @@ class CommonInfoForRaftTask : public RetryingTSRpcTaskWithTable {
   virtual std::string change_config_ts_uuid() const { return change_config_ts_uuid_; }
 
  protected:
+  // Also queues the removal of a task that the cluster balancer started.
+  void UnregisterAsyncTaskCallbackInternal() override;
+
   // Used by SendOrReceiveData. Return's false if RPC should not be sent.
   virtual Status PrepareRequest(int attempt) = 0;
 
@@ -752,6 +755,8 @@ class AsyncAlterTabletTier : public RetrySpecificTSRpcTaskWithTable {
  private:
   void HandleResponse(int attempt) override;
   bool SendRequest(int attempt) override;
+  // Also queues the removal of the task for the cluster balancer.
+  void UnregisterAsyncTaskCallbackInternal() override;
 
   const TabletInfoPtr tablet_;
   const std::string target_tier_;

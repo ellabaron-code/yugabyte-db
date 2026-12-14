@@ -13,7 +13,10 @@
 
 #pragma once
 
+#include <array>
+#include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -26,6 +29,8 @@
 
 #include "yb/master/catalog_entity_info.pb.h"
 #include "yb/master/cluster_balance_activity_info.h"
+#include "yb/master/cluster_balancer_queue.h"
+#include "yb/master/table_index.h"
 #include "yb/master/ts_descriptor.h"
 
 #include "yb/util/size_literals.h"
@@ -52,6 +57,12 @@ namespace master {
 using ::yb::ReplicaType;
 
 struct CBTabletMetadata {
+  // The tablet is included in PerTableLoadState::num_running_tablets_. Kept across runs.
+  bool counted_as_running = false;
+
+  // The number of replicas on tablet servers of the cluster, in any state. Kept across runs.
+  size_t replica_count = 0;
+
   bool is_missing_replicas() { return is_under_replicated || !under_replicated_placements.empty(); }
 
   bool has_wrong_placements() {
@@ -167,10 +178,12 @@ struct CBTabletServerMetadata {
   // on the path.
   std::unordered_map<std::string, int> path_to_starting_tablets_count;
 
-  // Set of paths sorted descending by tablets count.
+  // Set of paths sorted descending by tablets count. Changes with path_to_tablets and
+  // path_to_starting_tablets_count (PerTableLoadState::UpdateSortedPathLoad).
   std::vector<std::string> sorted_path_load_by_tablets_count;
 
-  // Set of paths sorted ascending by tablet leaders count.
+  // Set of paths sorted ascending by tablet leaders count. Changes with path_to_leaders and
+  // path_to_tablets (PerTableLoadState::UpdateSortedPathLoad).
   std::vector<std::string> sorted_path_load_by_leader_count;
 
   // The set of tablet ids that this tablet server is currently running.
@@ -213,6 +226,31 @@ struct CBTabletServerGlobalMetadata {
   // Disk usage and capacity summed over the data paths this TS reported in its last heartbeat.
   uint64_t disk_used_bytes = 0;
   uint64_t disk_capacity_bytes = 0;
+};
+
+class PerTableLoadState;
+
+// What a table adds to the metrics of a run.
+struct TableRunMetrics {
+  uint64_t load_difference = 0;
+  uint64_t data_to_balance_bytes = 0;
+  uint64_t tablets_in_wrong_placement = 0;
+  uint64_t blacklisted_leaders = 0;
+};
+
+// The table states of one cluster that a run has to visit, so that a run does not go over all
+// tables. Each table state keeps its own entries (PerTableLoadState::SetClusterSets).
+struct ClusterTableSets {
+  // tablets_missing_replicas_ is not empty.
+  std::unordered_set<PerTableLoadState*> missing_replicas;
+  // CheckTablets has something to do.
+  std::unordered_set<PerTableLoadState*> to_check;
+  // An input of the metrics of the table changed after the last run added them to `metrics`.
+  std::unordered_set<PerTableLoadState*> metrics_changed;
+  // Has data of one run: tablets_added_, skipped_by_run_, has_replicas_this_run_.
+  std::unordered_set<PerTableLoadState*> run_data;
+  // The sum of counted_metrics_ of the table states.
+  TableRunMetrics metrics;
 };
 
 struct Options {
@@ -333,16 +371,109 @@ struct Options {
 // the live and read-only placements).
 class PerRunState {
  public:
-  explicit PerRunState(const TabletInfoMap& tablet_map);
+  // Sets the counters of the pass to 0.
+  void ResetCounters();
   uint32_t tablets_in_wrong_placement_ = 0;
   uint32_t blacklisted_leaders_ = 0;
   uint32_t total_table_load_difference_ = 0;
   uint64_t estimated_data_to_balance_bytes_ = 0;
-  const TabletInfoMap& tablet_map_;
+  // The same tablets and tables as the tablet map and the tables of the catalog manager. The
+  // queue's processing thread adds and erases the entries.
+  TabletInfoMap tablet_map_;
+  TableIndex tables_;
 };
+
+// The sets of tablets that the cluster balancer keeps for each table and tablet server. The four
+// counts of a tablet server in CBTabletServerGlobalMetadata are the sizes of these sets, summed
+// over the counted tables.
+YB_DEFINE_ENUM(CBTabletSet, (kRunning)(kStarting)(kLeaders)(kSplitParents));
+
+template <class T>
+using CBTabletSetArray = std::array<T, kElementsInCBTabletSet>;
 
 // Placement-wide state and metrics. This is cleared between processing each placement (between the
 // live and read-only placements).
+// What the replicas of one running tablet give to the state of its table in one cluster. Only
+// the replicas on tablet servers in the placement of the cluster count.
+struct CBTabletReplicaState {
+  // A replica is on a tablet server of GlobalLoadState::dead_tservers_: `dead_ts`.
+  bool on_dead_ts = false;
+  TabletServerId dead_ts;
+  // A replica is on a tablet server of the cluster that the master no longer lists.
+  std::optional<TabletServerId> unknown_ts;
+  // A replica moves to its target storage tier.
+  bool tier_migration_in_progress = false;
+  // Not OK when the state of a replica does not tell if it is consensus ready.
+  Status replica_error;
+  // The tablet servers of the replicas with should_disable_lb_move.
+  std::vector<TabletServerId> disabled_on;
+  // The tablet server and the drive of each replica that is not running and consensus ready.
+  std::vector<std::pair<TabletServerId, std::string>> starting_on;
+
+  // The next three have the pending tasks of the cluster balancer applied, as AnalyzeTablets
+  // applied them in each run before.
+  // The tablet server and the drive of each running replica. Not the one of a pending remove.
+  std::vector<std::pair<TabletServerId, std::string>> running;
+  // The tablet servers of the starting replicas, and the one of a pending add.
+  std::vector<TabletServerId> starting;
+  // The tablet server and the drive of each leader replica. A pending step down moves the
+  // leader to its tablet server, with an empty drive.
+  std::vector<std::pair<TabletServerId, std::string>> leaders;
+  // A pending remove names a tablet server that has no running replica.
+  bool pending_remove_not_running = false;
+
+  // The tablet server of the leader replica, in any cluster, with the pending remove and the
+  // pending step down applied.
+  TabletServerId leader_uuid;
+  // A pending step down, and the master does not know the tablet server of the leader.
+  bool pending_stepdown_leader_unknown = false;
+  // The tablet servers of the replicas that are blacklisted.
+  std::vector<TabletServerId> blacklisted;
+  // The tablet server of a leader replica that is leader blacklisted.
+  std::vector<TabletServerId> leader_blacklisted;
+  // The tablet server of a pending remove.
+  std::optional<TabletServerId> removal_pending;
+  // The number of replicas on tablet servers of the cluster, in any state.
+  size_t replica_count = 0;
+  // The tablet servers of those replicas.
+  std::vector<TabletServerId> replica_on;
+
+  bool IsDefault() const {
+    return !on_dead_ts && disabled_on.empty() && starting_on.empty() && running.empty() &&
+           starting.empty() && leaders.empty() && !pending_remove_not_running &&
+           leader_uuid.empty() && !pending_stepdown_leader_unknown && blacklisted.empty() &&
+           leader_blacklisted.empty() && !removal_pending && replica_count == 0 &&
+           !unknown_ts && !tier_migration_in_progress && replica_error.ok();
+  }
+};
+
+class PerTableLoadState;
+
+// One tablet server in PerTableLoadState::sorted_load_, with the two loads that give its
+// position. The order is the one of PerTableLoadState::CompareLoad without a tablet.
+struct SortedLoadEntry {
+  size_t load = 0;
+  int global_load = 0;
+  TabletServerId ts_uuid;
+
+  auto operator<=>(const SortedLoadEntry&) const = default;
+  std::string ToString() const { return ts_uuid; }
+};
+using SortedLoad = std::set<SortedLoadEntry>;
+
+// One tablet server in a set of PerTableLoadState::sorted_leader_load_, with the values that
+// give its position: a leader blacklisted tablet server is last, then by the two leader loads.
+struct SortedLeaderLoadEntry {
+  bool leader_blacklisted = false;
+  size_t leader_load = 0;
+  int global_leader_load = 0;
+  TabletServerId ts_uuid;
+
+  auto operator<=>(const SortedLeaderLoadEntry&) const = default;
+  std::string ToString() const { return ts_uuid; }
+};
+using SortedLeaderLoad = std::set<SortedLeaderLoadEntry>;
+
 class GlobalLoadState {
  public:
   // Get the global load for a certain TS.
@@ -363,7 +494,7 @@ class GlobalLoadState {
 
   std::string ToString() {
     std::string out = "{ drive_aware: " + std::to_string(drive_aware_) + ", ts_info: {[";
-    for (const auto& ts_info : ts_descs_) {
+    for (const auto& [_, ts_info] : ts_descs_) {
       out += " ts_descriptor_info: " + ts_info->ToString();
       if (per_ts_global_meta_.find(ts_info->permanent_uuid()) != per_ts_global_meta_.end()) {
         out += ", global_load_count: " + per_ts_global_meta_[ts_info->permanent_uuid()].ToString();
@@ -383,9 +514,43 @@ class GlobalLoadState {
   // this many. Widens the minimum variance for global tablet moves only.
   size_t num_tablets_in_skipped_tables_ = 0;
 
-  TSDescriptorVector ts_descs_;
+  // The tablet servers the master knows, by uuid.
+  std::map<TabletServerId, TSDescriptorPtr> ts_descs_;
+
+  // The descriptor of `ts_uuid` in ts_descs_, null when the master does not know it.
+  const TSDescriptorPtr& FindTsDesc(const TabletServerId& ts_uuid) const {
+    static const TSDescriptorPtr kNoDesc;
+    auto it = ts_descs_.find(ts_uuid);
+    return it == ts_descs_.end() ? kNoDesc : it->second;
+  }
+
+  // The tablet servers of ts_descs_ that are not live, or have not sent a full tablet report,
+  // and are not blacklisted. Empty without check_ts_liveness_.
+  std::unordered_set<TabletServerId> dead_tservers_;
+  // The tablet servers of ts_descs_ whose last heartbeat is older than
+  // FLAGS_leader_balance_unresponsive_timeout_ms. They get no leaders.
+  std::unordered_set<TabletServerId> quiet_tservers_;
+  // Puts `ts_uuid` into dead_tservers_ or takes it out. Returns true if that changed the set.
+  bool UpdateDeadTServer(const TabletServerId& ts_uuid);
+  // The tablets that have a replica on `ts_uuid`, or nullptr.
+  const std::unordered_set<TabletId>* TabletsOf(const TabletServerId& ts_uuid) const;
+  // The replica state of the tablet for the cluster. A tablet server is in the placement of
+  // the cluster by the rule of PerTableLoadState::IsTsInRunPlacement.
+  CBTabletReplicaState TabletReplicaState(
+      const TabletId& tablet_id, ReplicaType type, const std::string& placement_uuid,
+      const std::string& live_placement_uuid) const;
+
+  void SetTsDescs(const TSDescriptorVector& ts_descs) {
+    ts_descs_.clear();
+    for (const auto& ts_desc : ts_descs) {
+      ts_descs_[ts_desc->permanent_uuid()] = ts_desc;
+    }
+  }
 
   bool drive_aware_ = true;
+
+  // The value of FLAGS_transaction_tables_use_preferred_zones.
+  bool transaction_tables_use_preferred_zones_ = false;
 
   // The list of tablet server ids that match the blacklist.
   std::set<TabletServerId> blacklisted_servers_;
@@ -419,7 +584,230 @@ class GlobalLoadState {
 
   ClusterBalancerActivityInfo activity_info_;
 
+  // A task the balancer started that has not finished.
+  struct PendingTask {
+    ClusterBalancerTaskType task_type;
+    TabletId tablet_id;
+    TabletServerId ts_uuid;
+    std::shared_ptr<RetryingRpcTask> task;
+  };
+  // The pending tasks by table. The per-table task maps are filled from this list.
+  std::unordered_map<TableId, std::vector<PendingTask>> pending_tasks_;
+
+  // Returns false if the task is already in the list.
+  bool AddPendingTask(const TableId& table_id, PendingTask pending_task);
+  // Returns the removed entry, if the task was in the list.
+  std::optional<PendingTask> RemovePendingTask(
+      const TableId& table_id, const RetryingRpcTask* task);
+  // A pending task of this type for the tablet, and for the tablet server if ts_uuid is set.
+  const PendingTask* FindPendingTask(
+      const TableId& table_id, ClusterBalancerTaskType task_type, const TabletId& tablet_id,
+      const TabletServerId* ts_uuid = nullptr) const;
+
+  // For the state the queue's processing thread keeps up to date.
+  void SetDiskSpace(
+      const TabletServerId& ts_uuid, uint64_t disk_used_bytes, uint64_t disk_capacity_bytes) {
+    auto& meta = per_ts_global_meta_[ts_uuid];
+    meta.disk_used_bytes = disk_used_bytes;
+    meta.disk_capacity_bytes = disk_capacity_bytes;
+  }
+  // The counts of a tablet server come from the sets, so its entry stays.
+  void RemoveTabletServer(const TabletServerId& ts_uuid) {
+    SetTabletServerPlacement(ts_uuid, std::nullopt);
+    SetDiskSpace(ts_uuid, 0, 0);
+  }
+  void ClearTabletServers() {
+    ts_placement_uuid_.clear();
+    placement_totals_.clear();
+    for (auto& [_, meta] : per_ts_global_meta_) {
+      meta.disk_used_bytes = 0;
+      meta.disk_capacity_bytes = 0;
+    }
+  }
+  // The placement of a registered tablet server, nullopt when it is no longer registered. The
+  // totals of a placement include only its registered tablet servers.
+  void SetTabletServerPlacement(
+      const TabletServerId& ts_uuid, const std::optional<std::string>& placement_uuid);
+
+  // The placement that the current pass balances.
+  std::string pass_placement_uuid_;
+
+  // Time at which the current run started. Only the balancer thread reads and writes it.
+  MonoTime current_time_ = MonoTime::Now();
+
+  // check_ts_liveness_ is used to indicate if the TS descriptors
+  // need to be checked if they are live and considered for Load balancing.
+  // In most scenarios, this would be true, except when we use the cluster_balance_mocked.h
+  // for triggering LB scenarios.
+  bool check_ts_liveness_ = true;
+
+  // The totals of the placement of the current pass.
+  int TotalStartingTablets() const;
+  int TotalTierMigrationsInFlight() const;
+
+  // The sources of a tier migration in flight: the tablet report, a pending AlterTabletTier task,
+  // and the balancer's record of an AlterTabletTier whose report has not arrived.
+  static constexpr uint8_t kTierReported = 1;
+  static constexpr uint8_t kTierPendingTask = 2;
+  static constexpr uint8_t kTierAwaitingReport = 4;
+  // A replica is in tier_migrations_in_flight_ while it has one source or more and its table is
+  // counted.
+  void SetTierMigrationSource(
+      const TabletId& tablet_id, const TabletServerId& ts_uuid, uint8_t source, bool on);
+
+  // The pass gives the number of tablets of a table it skips, and 0 for a table it does not skip.
+  // num_tablets_in_skipped_tables_ is the sum.
+  void SetTableSkipped(const TableId& table_id, size_t num_tablets);
+
+  // True when the queue's processing thread keeps the sets of each table and tablet server, and
+  // the counts in per_ts_global_meta_ with them. A PerTableLoadState then changes the counts only
+  // through AddToTabletSet / RemoveFromTabletSet, and only for the decisions of the pass. False in
+  // the mocked balancer, where a PerTableLoadState changes the counts itself.
+  bool keeps_table_sets_ = false;
+
+  // The functions below change a set and the count of the tablet server in the same step. The
+  // count changes only when the table is counted (SetTableCounted).
+
+  // Return true when the set changed.
+  bool AddToTabletSet(
+      CBTabletSet set, const TableId& table_id, const TabletServerId& ts_uuid,
+      const TabletId& tablet_id, uint64_t starting_size = 0);
+  bool RemoveFromTabletSet(
+      CBTabletSet set, const TableId& table_id, const TabletServerId& ts_uuid,
+      const TabletId& tablet_id);
+
+  // The pass sets this for each table it balances, and clears it for each table it skips.
+  void SetTableCounted(const TableId& table_id, bool counted);
+
+
+  // The data of the queue items. Each function calculates the sets of the tablet again.
+  void SetTabletState(
+      const TabletId& tablet_id, const TableId& table_id, bool running, bool hidden,
+      const std::vector<TabletId>& split_children);
+  void SetTabletReplicas(
+      const TabletId& tablet_id, std::shared_ptr<const TabletReplicaMap> replicas);
+  void SetTabletTask(
+      const TabletId& tablet_id, ClusterBalancerTaskType task_type, const TabletServerId& ts_uuid,
+      bool added);
+  void RemoveTablet(const TabletId& tablet_id);
+  void ClearTablets();
+  // The table of the tablet, or an empty string when it is not known.
+  const TableId& TableOfTablet(const TabletId& tablet_id) const;
+  // The tablets of the table, or nullptr.
+  const std::unordered_set<TabletId>* TabletsOfTable(const TableId& table_id) const;
+  // RUNNING in the catalog.
+  bool IsTabletRunning(const TabletId& tablet_id) const;
+  // The replicas of the tablet, can be nullptr.
+  std::shared_ptr<const TabletReplicaMap> TabletReplicas(const TabletId& tablet_id) const;
+  // The placement uuid of a registered tablet server, or nullptr.
+  const std::string* PlacementUuidOf(const TabletServerId& ts_uuid) const;
+  // The tables that have a replica on a tablet server of the read replica cluster. A tablet
+  // server that is not registered counts for each cluster.
+  std::unordered_set<TableId> TablesWithReplicasIn(
+      const std::string& placement_uuid, const std::string& live_placement_uuid) const;
+  // Calculates the sets of each tablet that has a replica on the tablet server again.
+  void UpdateTabletSetsOf(const TabletServerId& ts_uuid);
+  // The size of the largest replica of the tablet.
+  uint64_t TabletSize(const TabletId& tablet_id) const;
+  // A split parent is a running tablet that is not hidden and has a running child in the table.
+  bool IsSplitParent(const TabletId& tablet_id) const;
+  // The split parent of a child, or nullptr.
+  const TabletId* SplitParentOf(const TabletId& tablet_id) const;
+  // The leader step down failures of the tablet, or nullptr.
+  const LeaderStepDownFailureTimes* LeaderStepDownFailures(const TabletId& tablet_id) const;
+  void SetLeaderStepDownFailure(
+      const TabletId& tablet_id, const TabletServerId& ts_uuid, MonoTime failure_time);
+  // Erases the failure if it is still the one of `failure_time`.
+  void EraseLeaderStepDownFailure(
+      const TabletId& tablet_id, const TabletServerId& ts_uuid, MonoTime failure_time);
+
+  // Starts a pass: clears the data that belongs to one pass.
+  void ResetForPass();
+
+  // A table state has the tablet server in its sorted_load_ / no longer has it. A change of a
+  // global load of the tablet server moves it in sorted_load_ or sorted_leader_load_ of each of
+  // these table states.
+  void AddSortedLoadTable(const TabletServerId& ts_uuid, PerTableLoadState* table_state);
+  void RemoveSortedLoadTable(const TabletServerId& ts_uuid, PerTableLoadState* table_state);
+  // While set, a change of a global load moves no tablet server. When cleared, each tablet server
+  // whose global load changed meanwhile moves one time. For a step that changes many counts and
+  // reads no sorted_load_ and no sorted_leader_load_.
+  void SetDeferGlobalLoadChanges(bool defer);
+
  private:
+  // `leaders`: the global leader load changed, else the global load.
+  void GlobalLoadChanged(const TabletServerId& ts_uuid, bool leaders);
+  std::unordered_map<TabletServerId, std::unordered_set<PerTableLoadState*>> sorted_load_tables_;
+  bool defer_global_load_changes_ = false;
+  // By `leaders`.
+  std::array<std::unordered_set<TabletServerId>, 2> deferred_global_load_changes_;
+
+  // What the processing thread knows about one tablet.
+  struct TabletFacts {
+    TableId table_id;
+    // RUNNING in the catalog.
+    bool running = false;
+    bool hidden = false;
+    std::vector<TabletId> split_children;
+    std::shared_ptr<const TabletReplicaMap> replicas;
+    // The tablet server of the pending task of each ClusterBalancerTaskType.
+    std::array<std::optional<TabletServerId>, kElementsInClusterBalancerTaskType> pending_task_ts;
+    // The tablet servers that have this tablet in each set.
+    CBTabletSetArray<std::vector<TabletServerId>> in_sets;
+    // Tablet server -> the sources (kTier...) of its tier migration in flight.
+    std::unordered_map<TabletServerId, uint8_t> tier_sources;
+    // Kept here too, so that a tablet entry that is erased and added again gets them.
+    LeaderStepDownFailureTimes leader_stepdown_failures;
+  };
+
+  struct PlacementTotals {
+    int starting_tablets = 0;
+    int tier_migrations_in_flight = 0;
+  };
+  void ChangePlacementTotal(
+      const TabletServerId& ts_uuid, int PlacementTotals::* total, int delta);
+  void ClearTierMigrations(const TabletId& tablet_id, TabletFacts* facts);
+  bool TableCounted(const TableId& table_id) const;
+  // A replica is in tier_migrations_in_flight_ when it has a source and its table is counted.
+  void SetTierMigrationInFlight(
+      const TabletId& tablet_id, const TabletServerId& ts_uuid, bool in_flight);
+  void SetTabletTable(const TabletId& tablet_id, TabletFacts* facts, const TableId& table_id);
+  void EraseTableTablet(const TableId& table_id, const TabletId& tablet_id);
+
+  // For each set: tablet -> size counted in starting_tablets_size (0 except in kStarting).
+  using TabletSets = CBTabletSetArray<std::unordered_map<TabletId, uint64_t>>;
+
+  struct TableSets {
+    bool counted = false;
+    // Not 0 when the pass skipped the table.
+    size_t skipped_tablets = 0;
+    std::unordered_map<TabletServerId, TabletSets> per_ts;
+    // The tablets of the table that have a tier migration source.
+    std::unordered_set<TabletId> tier_tablets;
+  };
+
+  void ChangeCount(
+      CBTabletSet set, const TabletServerId& ts_uuid, int count_delta, int64_t size_delta);
+
+  // Calculates the sets that the tablet must be in and applies the difference.
+  void UpdateTabletSets(const TabletId& tablet_id);
+  // The parent of a split child depends on the child.
+  void UpdateSplitParentOf(const TabletId& tablet_id);
+  bool IsSplitParent(const TabletFacts& facts) const;
+
+  std::unordered_map<TableId, TableSets> table_sets_;
+  std::unordered_map<TabletId, TabletFacts> tablet_facts_;
+  // Table -> its tablets in tablet_facts_.
+  std::unordered_map<TableId, std::unordered_set<TabletId>> table_tablets_;
+  // Split child -> split parent.
+  std::unordered_map<TabletId, TabletId> split_parent_of_;
+  // Tablet server -> the tablets that have a replica on it.
+  std::unordered_map<TabletServerId, std::unordered_set<TabletId>> ts_tablets_;
+  // Placement uuid -> the totals of its registered tablet servers.
+  std::unordered_map<std::string, PlacementTotals> placement_totals_;
+  // The registered tablet servers.
+  std::unordered_map<TabletServerId, std::string> ts_placement_uuid_;
+
   // Map from tablet server ids to the global metadata we store for each.
   std::unordered_map<TabletServerId, CBTabletServerGlobalMetadata> per_ts_global_meta_;
 
@@ -432,6 +820,11 @@ class PerTableLoadState {
   explicit PerTableLoadState(GlobalLoadState* global_state);
 
   virtual ~PerTableLoadState();
+
+  // Adds or erases the entry of a pending task. Erases the entry whatever tablet server it names.
+  void SetPendingTask(
+      ClusterBalancerTaskType task_type, const TabletId& tablet_id, const TabletServerId& ts_uuid,
+      bool added);
 
   // Comparators used for sorting by load.
   bool CompareLoad(
@@ -453,16 +846,6 @@ class PerTableLoadState {
     optional_ref<const TabletId> tablet_id_;
   };
 
-  // Comparator to sort tablet servers' leader load.
-  struct LeaderLoadComparator {
-    explicit LeaderLoadComparator(PerTableLoadState* state, GlobalLoadState* global_state)
-      : state_(state), global_state_(global_state) {}
-    bool operator()(const TabletServerId& a, const TabletServerId& b);
-
-    PerTableLoadState* state_;
-    GlobalLoadState* global_state_;
-  };
-
   // Get the load for a certain TS: its running and starting replicas, minus the split parents
   // about to be deleted.
   size_t GetLoad(const TabletServerId& ts_uuid) const;
@@ -471,6 +854,49 @@ class PerTableLoadState {
 
   // Get the load for a certain TS.
   size_t GetLeaderLoad(const TabletServerId& ts_uuid) const;
+
+  // The entry of a running tablet. Adds the tablet to num_running_tablets_ once.
+  CBTabletMetadata& AddRunningTablet(const TabletId& tablet_id);
+  // Erases the entry of a tablet that stopped running or was removed.
+  void EraseTablet(const TabletId& tablet_id);
+  // Change the entry of the tablet, if the table has one.
+  void SetTabletSize(const TabletId& tablet_id, uint64_t size);
+  void SetSplitParent(const TabletId& tablet_id, bool is_split_parent);
+  // Takes out what the tablet gave to tablets_on_dead_ts_ and to the tablet server entries
+  // before, and puts in `replica_state`.
+  void SetTabletReplicaState(const TabletId& tablet_id, CBTabletReplicaState replica_state);
+  // The steps of AnalyzeTablets for the pending tasks of the table: the two checks below, and
+  // tablets_added_ for a pending add. Only for a tablet that is still in the table.
+  Status ApplyPendingTasks();
+  // The steps of AnalyzeTablets for a pending task. The sets of the tablet servers already
+  // have the pending tasks; these set the fields that a run fills.
+  Status ApplyPendingRemove(const TabletId& tablet_id, const TabletServerId& from_ts);
+  Status ApplyPendingStepDown(const TabletId& tablet_id, const TabletServerId& to_ts);
+  // The zone or the storage tiers of the tablet server changed, or it was removed.
+  void TabletServerChanged(const TabletServerId& ts_uuid);
+  // The blacklisted tablet servers changed.
+  void BlacklistChanged();
+  // UpdateTabletReplicaCounts for every tablet. For a new placement of the table, or a new
+  // FLAGS_replication_factor.
+  void UpdateAllTabletReplicaCounts();
+  // The master replaced its tablet servers.
+  void ClearTabletServers();
+  void SetLeaderStepDownFailure(
+      const TabletId& tablet_id, const TabletServerId& ts_uuid, MonoTime failure_time);
+  // Erases the failure if it is still the one of `failure_time`.
+  void EraseLeaderStepDownFailure(
+      const TabletId& tablet_id, const TabletServerId& ts_uuid, MonoTime failure_time);
+  void UpdateAverageTabletSize();
+  // Changes the descriptor in the entry of the tablet server, if the table has one.
+  void SetTsDescriptor(const TSDescriptorPtr& ts_desc);
+
+  // per_ts_meta_ has an entry only for a tablet server that has something of this table.
+  // Adds the entry of a tablet server that got a replica of a tablet of this table.
+  void AddTabletServerEntry(const TabletServerId& ts_uuid);
+  // The entry of `ts_uuid`, or an empty one.
+  const CBTabletServerMetadata& TsMeta(const TabletServerId& ts_uuid) const;
+  // The descriptor of `ts_uuid`, null when the master does not know it.
+  const TSDescriptorPtr& TsDesc(const TabletServerId& ts_uuid) const;
 
   bool IsTsInLivePlacement(const TSDescriptorPtr& ts_desc) {
     return ts_desc->placement_uuid() == options_->live_placement_uuid;
@@ -488,20 +914,37 @@ class PerTableLoadState {
   // Whether the replica is outside the placement this run balances (or its tserver is gone).
   bool ShouldSkipReplica(const TabletReplica& replica);
 
-  // Method called when initially analyzing tablets, to build up load and usage information.
-  // Returns an OK status if the method succeeded or an error if there are transient errors in
-  // updating the internal state.
-  Status UpdateTablet(TabletInfo* tablet);
+  // Called when a run analyzes the table. Returns an error when a tablet of the table has a
+  // replica that stops the run for this table, and sets the activity flags of the run. Reads
+  // only what SetTabletReplicaState keeps.
+  Status CheckTablets();
 
-  // Flags the tablet as a split parent about to be deleted (CBTabletMetadata::is_split_parent)
-  // and stops counting its replicas in the per tablet server and global load.
-  void MarkAsSplitParent(const TabletId& tablet_id);
-
-  virtual void UpdateTabletServer(std::shared_ptr<TSDescriptor> ts_desc);
+  // The cluster of this state. sorted_load_ holds only tablet servers of this cluster.
+  void SetCluster(
+      ReplicaType type, const std::string& placement_uuid,
+      const std::string& live_placement_uuid);
+  // Puts the tablet server into sorted_load_ or takes it out: it is in when it is live with a
+  // full tablet report, in the cluster of this state and not in ts_outside_placement_.
+  void UpdateSortedLoadMember(const TabletServerId& ts_uuid);
+  // Moves the tablet server to its position in sorted_load_ after a change of one of its loads.
+  void UpdateSortedLoad(const TabletServerId& ts_uuid);
+  // Puts the tablet server into the set of its priority in sorted_leader_load_, or takes it
+  // out: it is in when it is in sorted_load_ of the live cluster, not blacklisted and not in
+  // quiet_tservers_. The priority follows the leader blacklist and affinitized_zones_.
+  void UpdateSortedLeaderLoadMember(const TabletServerId& ts_uuid);
+  // Moves the tablet server to its position in its set of sorted_leader_load_ after a change of
+  // one of its leader loads.
+  void UpdateSortedLeaderLoad(const TabletServerId& ts_uuid);
+  // affinitized_zones_ was set. Changes the priorities when the zones are other ones.
+  void AffinitizedZonesChanged();
 
   void SetInitialized() {
     DCHECK(!initialized_);
     initialized_ = true;
+  }
+
+  void SetNotInitialized() {
+    initialized_ = false;
   }
 
   // Checks whether a replica of tablet_id can be added to to_ts. from_ts is the tserver the
@@ -513,6 +956,9 @@ class PerTableLoadState {
   // Callers must pass from_ts explicitly (empty if none) to make that decision conscious.
   Result<bool> CanAddTabletToTabletServer(
       const TabletId& tablet_id, const TabletServerId& to_ts, const TabletServerId& from_ts);
+  // CanAddTabletToTabletServer says no for every tablet: the checks of it that do not look at
+  // the tablet.
+  bool RefusesAllTablets(const TabletServerId& to_ts);
 
   // Whether a candidate in 'to_block' (its placement block from GetValidPlacement; ignored when
   // placement_ has no blocks) must have placement_'s storage tier: true with tiered storage on
@@ -523,9 +969,12 @@ class PerTableLoadState {
   // disk. Computed once per block (or once per placement) per run.
   bool IsStorageTierEnforced(const std::optional<CloudInfoPB>& to_block);
 
-  // Caches the per-block effective maximums from placement_. Must be called once placement_ is
-  // final for the run (see ClusterLoadBalancer::PopulateReplicationInfo).
-  void CachePlacementBlockMaxReplicas();
+  // Sets placement_ and the values that depend on placement_ alone. With num_replicas_from_flag
+  // the number of replicas of the table is FLAGS_replication_factor.
+  void SetPlacement(const PlacementInfoPB& placement, bool num_replicas_from_flag);
+
+  // The number of replicas of a tablet of this table.
+  int32_t num_replicas() const;
 
   // Effective maximum number of replicas for the placement block matching cloud_info (as returned
   // by GetValidPlacement). Blocks without an explicit maximum are bounded by num_replicas.
@@ -547,38 +996,23 @@ class PerTableLoadState {
 
   Status RemoveReplica(const TabletId& tablet_id, const TabletServerId& from_ts);
 
-  void SortLoad();
-
-  void SortDriveLoad();
-
   Status MoveLeader(const TabletId& tablet_id,
                     const TabletServerId& from_ts,
                     const TabletServerId& to_ts = "",
                     const TabletServerId& to_ts_path = "");
 
-  void SortLeaderLoad();
-
-  void SortDriveLeaderLoad();
-
   int AdjustLeaderBalanceThreshold(int zone_set_size);
-
-  Status AddRunningTablet(const TabletId& tablet_id,
-                          const TabletServerId& ts_uuid,
-                          const std::string& path);
 
   Status RemoveRunningTablet(const TabletId& tablet_id, const TabletServerId& ts_uuid);
 
   Status AddStartingTablet(const TabletId& tablet_id, const TabletServerId& ts_uuid);
 
-  // Note: this does not call SortLeaderLoad.
   Status AddLeaderTablet(const TabletId& tablet_id,
                          const TabletServerId& ts_uuid,
                          const std::string& ts_path);
 
-  // Note: this does not call SortLeaderLoad.
   Status RemoveLeaderTablet(const TabletId& tablet_id, const TabletServerId& ts_uuid);
 
-  Status AddDisabledByTSTablet(const TabletId& tablet_id, const TabletServerId& ts_uuid);
 
   std::string ToString() const {
     std::stringstream out;
@@ -605,10 +1039,7 @@ class PerTableLoadState {
     out << Format("tablets_wrong_placement: $0, ", tablets_wrong_placement_);
     out << Format("tablets_with_badly_placed_leaders: $0, ", tablets_with_badly_placed_leaders_);
     out << Format("tablets_added: $0, ", tablets_added_);
-    out << Format("leader_balance_threshold: $0, ", leader_balance_threshold_);
     out << Format("sorted_leader_load: $0, ", sorted_leader_load_);
-    out << Format("use_preferred_zones: $0, ", use_preferred_zones_);
-    out << Format("check_ts_liveness_: $0, ", check_ts_liveness_);
     out << Format("allow_only_leader_balancing: $0, ", allow_only_leader_balancing_);
 
     out << "affinitized_zones: [";
@@ -639,11 +1070,19 @@ class PerTableLoadState {
   // track of the placement block policies between cluster and table level.
   PlacementInfoPB placement_;
 
+  // The replication info of the table has a read replica placement. Set with placement_, by
+  // the events that can change the replication info of the table.
+  bool has_read_replica_placement_ = true;
+
+  // placement_ has no number of replicas and the table uses FLAGS_replication_factor. The flag
+  // can change at runtime, so num_replicas() reads it each time.
+  bool num_replicas_from_flag_ = false;
+
   // Cache for IsStorageTierEnforced, per block.
   std::unordered_map<CloudInfoPB, bool, cloud_hash, cloud_equal_to> storage_tier_enforced_by_block_;
 
-  // Effective maximum replicas per placement block of placement_, see
-  // CachePlacementBlockMaxReplicas.
+  // Effective maximum replicas per placement block of placement_, see SetPlacement. With
+  // num_replicas_from_flag_ it has no entry for a block without an explicit maximum.
   std::unordered_map<CloudInfoPB, size_t, cloud_hash, cloud_equal_to>
       placement_block_max_replicas_;
 
@@ -657,7 +1096,9 @@ class PerTableLoadState {
   // replica of a running tablet of the table, sorted ascending by load. Not all live tablet
   // servers: one outside the placement that has only a pending add, or only replicas of tablets
   // that are not running, is not here.
-  std::vector<TabletServerId> sorted_load_;
+  // No run builds or sorts it: UpdateSortedLoadMember keeps the members and UpdateSortedLoad the
+  // order, at each change.
+  SortedLoad sorted_load_;
 
   // Set of tablet ids that have been determined to have missing replicas. This can mean they are
   // generically under-replicated (2 replicas active, but 3 configured), or missing replicas in
@@ -686,9 +1127,6 @@ class PerTableLoadState {
   // List of tablet ids that have been added to a new tablet server.
   std::set<TabletId> tablets_added_;
 
-  // Number of leaders per each tablet server to balance below.
-  const int leader_balance_threshold_ = 0;
-
   // Table server ids that are eligible for leader placement.
   // Holds only tablet servers that are in sorted_load_.
   // The outer list is sorted by descending priority (value 1 is highest priority).
@@ -706,7 +1144,9 @@ class PerTableLoadState {
   // And if B was also leader blacklisted:
   // [[A] [C],[E,D,B,F]]
   // If affinitized leaders is not enabled, all servers are treated as priority 1.
-  std::vector<std::vector<TabletServerId>> sorted_leader_load_;
+  // No run builds or sorts it: UpdateSortedLeaderLoadMember keeps the members and
+  // UpdateSortedLeaderLoad the order, at each change. The last set is never empty.
+  std::vector<SortedLeaderLoad> sorted_leader_load_;
 
   std::unordered_map<TableId, TabletToTabletServerMap> pending_add_replica_tasks_;
   std::unordered_map<TableId, TabletToTabletServerMap> pending_remove_replica_tasks_;
@@ -717,9 +1157,6 @@ class PerTableLoadState {
   // (ClusterLoadBalancer::tier_migrations_awaiting_report_) stands in for it.
   TabletToTabletServersMap pending_tier_migration_tasks_;
 
-  // Time at which we started the current round of load balancing.
-  MonoTime current_time_;
-
   // The knobs we use for tweaking the flow of the algorithm.
   Options* options_;
 
@@ -727,42 +1164,118 @@ class PerTableLoadState {
   // remove are executed.
   GlobalLoadState* global_state_;
 
-  // Boolean whether tablets for this table should respect the affinitized zones.
-  bool use_preferred_zones_ = true;
-
-  // check_ts_liveness_ is used to indicate if the TS descriptors
-  // need to be checked if they are live and considered for Load balancing.
-  // In most scenarios, this would be true, except when we use the cluster_balance_mocked.h
-  // for triggering LB scenarios.
-  bool check_ts_liveness_ = true;
-  // Allow only leader balancing for this table.
+  // Allow only leader balancing for this table: tablets_on_dead_ts_ is not empty.
+  // Changes only in SetTabletReplicaState and EraseTablet.
   bool allow_only_leader_balancing_ = false;
+  // The running tablets with a replica on a tablet server of GlobalLoadState::dead_tservers_
+  // that is in the placement of the cluster.
+  std::unordered_set<TabletId> tablets_on_dead_ts_;
+  // The running tablets with CBTabletReplicaState::unknown_ts, tier_migration_in_progress, a
+  // replica that is not consensus ready (starting_on), and replica_error.
+  std::unordered_set<TabletId> tablets_on_unknown_ts_;
+  std::unordered_set<TabletId> tablets_with_tier_migration_;
+  std::unordered_set<TabletId> tablets_with_starting_replica_;
+  std::unordered_set<TabletId> tablets_with_replica_error_;
+  // What each tablet gave to the tablet server entries (SetTabletReplicaState).
+  std::unordered_map<TabletId, CBTabletReplicaState> tablet_replica_states_;
+  // Takes the tablet out of the sets of the tablet server.
+  void TakeOutOfTsSets(const TabletServerId& ts_uuid, const TabletId& tablet_id);
+  // Sets the fields of the tablet entry that follow from its replicas and pending tasks, and
+  // split_parent_tablets of its tablet servers, from tablet_replica_states_.
+  void UpdateTabletReplicaCounts(const TabletId& tablet_id);
 
-  // List of availability zones for affinitized leaders.
+  // List of availability zones for affinitized leaders. Empty for a transaction status table
+  // without FLAGS_transaction_tables_use_preferred_zones.
   std::vector<AffinitizedZonesSet> affinitized_zones_;
 
+  // Changes only in AddRunningTablet and EraseTablet.
   int num_running_tablets_ = 0;
 
   // Running split parents about to be deleted, which are left out of the load (see
-  // MarkAsSplitParent). Included in num_running_tablets_.
+  // CBTabletServerMetadata::split_parent_tablets). Included in num_running_tablets_.
+  // Changes only in AddRunningTablet, SetSplitParent and EraseTablet.
   int num_split_parents_ = 0;
 
-  // Average size of a running tablet in the table.
+  // Sum of CBTabletMetadata::size of the running tablets, and their average size.
+  // Change only in AddRunningTablet, SetTabletSize and EraseTablet.
+  uint64_t total_tablet_size_ = 0;
   uint64_t average_tablet_size_ = 0;
 
+  // A run leaves this table out.
+  bool skipped() const;
+  // The events of the table and of the tablespaces say so (ClusterLoadBalancer::UpdateTableSkip).
+  void SetSkippedByEvents(bool skipped);
+  // The current run found a problem. The next run clears it.
+  void SetSkippedByRun(bool skipped);
+  // For a table with no read replica placement in a read replica cluster: the current run found
+  // a replica of the table in the cluster. The next run clears it.
+  void SetHasReplicasThisRun(bool has_replicas);
+  void SetHasReadReplicaPlacement(bool has_placement);
+  bool skipped_by_run() const { return skipped_by_run_; }
+
+  // Gives the table state the sets of its cluster. It keeps its entries in them from here.
+  void SetClusterSets(ClusterTableSets* cluster_sets);
+  // tablets_missing_replicas_ changed.
+  void MissingReplicasChanged();
+  // An input of the metrics of the table changed.
+  void MetricsChanged();
+  // tablets_added_ got a tablet.
+  void RunDataChanged();
+  // What the table adds to ClusterTableSets::metrics now.
+  TableRunMetrics counted_metrics_;
+
+  // The result of ClusterLoadBalancer::EstimateTableLoadDifference for this table. Empty after a
+  // change of one of its inputs: the tablet servers of sorted_load_ and their loads of this
+  // table, the blacklist, the placement, the number of tablets. A run fills it again.
+  std::optional<Result<size_t>> load_estimate_;
+
  private:
-  // Whether the fields above are all initialized correctly
-  // State-modifying functions that expect to only be called before / after initialization
-  // can SCHECK initialized_ is false / true respectively.
-  bool initialized_ = false;
+  // False only while a run applies the pending add tasks of the table (CountPendingTasks):
+  // the queue's processing thread already counted them.
+  bool initialized_ = true;
 
-  size_t GetReplicaCount(std::shared_ptr<const TabletReplicaMap> replica_map);
+  bool skipped_by_events_ = false;
+  bool skipped_by_run_ = false;
+  bool has_replicas_this_run_ = false;
+  ClusterTableSets* cluster_sets_ = nullptr;
+  // One of the sets that CheckTablets reads changed.
+  void CheckSetsChanged();
+  void ResetLoadEstimate();
+
   std::unordered_map<TabletServerId, std::optional<CloudInfoPB>> ts_valid_placement_;
+  // The entry of `ts_uuid`, added when it is missing. Null when the master does not know it.
+  CBTabletServerMetadata* GetOrAddTsMeta(const TabletServerId& ts_uuid);
+  void EraseTsMetaIfEmpty(const TabletServerId& ts_uuid);
 
-  // Adds the tablet server to sorted_load_ and, when it can take leaders, to sorted_leader_load_.
-  void AddToSortedLists(const TabletServerId& ts_uuid);
-  // Tablet servers that no placement block of the table matches and that are not in the lists.
+  // The position of each tablet server of sorted_load_.
+  std::unordered_map<TabletServerId, SortedLoad::iterator> sorted_load_pos_;
+  // The set and the position of each tablet server of sorted_leader_load_. A set that moves in
+  // memory keeps its nodes, so the positions stay valid when the vector grows.
+  struct SortedLeaderLoadPos {
+    size_t priority;
+    SortedLeaderLoad::iterator it;
+  };
+  std::unordered_map<TabletServerId, SortedLeaderLoadPos> sorted_leader_load_pos_;
+  // The zones of the last AffinitizedZonesChanged.
+  std::optional<std::string> last_affinitized_zones_;
+  void ClearSortedLoad();
+  // Sets sorted_path_load_by_tablets_count and sorted_path_load_by_leader_count of the tablet
+  // server.
+  void UpdateSortedPathLoad(const TabletServerId& ts_uuid);
+  // See SetCluster.
+  bool cluster_set_ = false;
+  ReplicaType cluster_type_ = ReplicaType::kLive;
+  std::string cluster_placement_uuid_;
+  std::string cluster_live_placement_uuid_;
+  // Tablet servers that no placement block of the table matches and that have no replica of
+  // the table. They are not in the lists. Kept across runs.
   std::unordered_set<TabletServerId> ts_outside_placement_;
+  // The number of replicas of the table on each tablet server of the cluster.
+  std::unordered_map<TabletServerId, int> ts_replica_counts_;
+  // Puts the tablet server into ts_outside_placement_ or takes it out.
+  void UpdateTsOutsidePlacement(const TabletServerId& ts_uuid);
+  // The placement of the last SetPlacement, serialized.
+  std::optional<std::string> last_placement_;
   const std::string uninitialized_ts_meta_format_msg_ =
       "Found uninitialized ts_meta: ts_uuid: $0, table_uuid: $1";
 

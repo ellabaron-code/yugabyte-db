@@ -582,7 +582,12 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
 
     // Set the TServer metrics in TS Descriptor.
     if (req->has_metrics()) {
-      ts_desc->UpdateMetrics(req->metrics());
+      uint64_t disk_used_bytes = 0;
+      uint64_t disk_capacity_bytes = 0;
+      if (ts_desc->UpdateMetrics(req->metrics(), &disk_used_bytes, &disk_capacity_bytes)) {
+        catalog_manager_->cluster_balancer_queue().TServerDiskChanged(
+            ts_desc, disk_used_bytes, disk_capacity_bytes);
+      }
     }
 
     // One catalog lookup per heartbeat for the tablet report and the metrics below: the shared
@@ -912,6 +917,7 @@ Result<bool> MasterHeartbeatServiceImpl::ProcessTabletReport(
     }
     if (completed_full_report) {
       ts_desc->CompleteFullReport(ts_instance);
+      catalog_manager_->cluster_balancer_queue().TServerBack(ts_desc);
     }
   }
 
@@ -1169,6 +1175,9 @@ Status MasterHeartbeatServiceImpl::ProcessTabletReportBatch(
     l.second.Commit();
   }
   tablet_write_locks.clear();
+  for (const auto& tablet : mutated_tablets) {
+    catalog_manager_->QueueTabletStateForBalancer(*tablet);
+  }
 
   // Unlock the tables; we no longer need to access their state.
   table_read_locks.clear();
@@ -1665,6 +1674,8 @@ bool MasterHeartbeatServiceImpl::ProcessTabletMetadata(
   };
   const bool updated = tablet->UpdateReplicaInfo(ts_uuid, drive_info);
   if (updated) {
+    catalog_manager_->cluster_balancer_queue().TabletReplicasChanged(
+        tablet->id(), tablet->GetReplicaLocations());
     master_->tablet_split_manager().ReplicaDriveInfoUpdated(tablet, drive_info);
   }
   return updated;
@@ -1837,6 +1848,7 @@ MasterHeartbeatServiceImpl::RegisterTServerOrRespond(
           "Failed to delete notifications replication slot for restarted tserver $0", ts_uuid));
     }
 
+    catalog_manager_->cluster_balancer_queue().TServerHeartbeat(*desc_result);
     return desc_result;
   }
   auto& status = desc_result.status();
@@ -1867,6 +1879,7 @@ Result<TSDescriptorPtr> MasterHeartbeatServiceImpl::UpdateAndReturnTSDescriptorO
   }
   auto desc_result = server_->ts_manager()->LookupAndUpdateTSFromHeartbeat(req, epoch);
   if (desc_result.ok()) {
+    catalog_manager_->cluster_balancer_queue().TServerHeartbeat(*desc_result);
     return desc_result;
   }
   // todo(zdrudi): be more precise about the error code here.

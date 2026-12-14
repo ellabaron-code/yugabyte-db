@@ -2201,6 +2201,7 @@ Status CatalogManager::RepartitionTable(const TableInfoPtr& table,
       auto tablet_map_checkout = tablet_map_.CheckOut();
       for (auto& new_tablet : new_tablets) {
         InsertOrDie(tablet_map_checkout.get_ptr(), new_tablet->tablet_id(), new_tablet);
+        cluster_balancer_queue_.TabletMapAdded(new_tablet);
         TrackNewTablet(new_tablet);
       }
       VLOG_WITH_FUNC(3) << "Prepared creation of " << new_tablets.size()
@@ -2267,6 +2268,9 @@ Status CatalogManager::RepartitionTable(const TableInfoPtr& table,
     // Note that in-mem table->tablet map has already been updated by this point.
     unlocker_new.Commit();
     unlocker_old.Commit();
+    for (const auto& old_tablet : old_tablets) {
+      cluster_balancer_queue_.TabletRemoved(old_tablet->id());
+    }
     table_lock.Commit();
     VLOG_WITH_FUNC(1) << "Committed to memory: table " << table->id() << " repartition from "
                       << old_tablets.size() << " tablets to " << new_tablets.size() << " tablets";
@@ -3588,6 +3592,9 @@ void CatalogManager::CleanupHiddenTables(
   }
   for (auto& lock : locks) {
     lock.Commit();
+  }
+  for (const auto& table : expired_tables) {
+    cluster_balancer_queue_.TableStateChanged(table);
   }
 
   if (FLAGS_enable_table_rewrite_for_cdcsdk_table) {

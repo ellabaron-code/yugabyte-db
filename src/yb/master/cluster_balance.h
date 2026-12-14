@@ -28,6 +28,7 @@
 #include "yb/master/master_fwd.h"
 #include "yb/master/cluster_balance_util.h"
 #include "yb/master/cluster_balance_activity_info.h"
+#include "yb/master/cluster_balancer_queue.h"
 #include "yb/master/ts_descriptor.h"
 #include "yb/master/ysql_tablespace_manager.h"
 
@@ -86,15 +87,24 @@ class ClusterLoadBalancer {
   // Executes one run of the cluster balancing algorithm. This currently does not persist any state,
   // so it needs to scan the in-memory tablet and TS data in the CatalogManager on every run and
   // create a new PerTableLoadState object.
-  void RunClusterBalancerWithOptions(
-      Options* options, const std::vector<TableInfoPtr>& tables, const TabletInfoMap& tablet_map);
+  // Runs the cluster balancer for the cluster `placement_uuid`.
+  void RunClusterBalancerWithOptions(const std::string& placement_uuid)
+      REQUIRES(shared_state_mutex_);
 
   // Runs the cluster balancer once for the live and all read only clusters, in order
-  // of the cluster config.
+  // of the cluster config. Uses the shared state as it is.
+  void RunClusterBalancerPass(const LeaderEpoch& epoch);
+
+  // For tests: waits until the shared state has every change made before the call, then runs
+  // RunClusterBalancerPass.
   void RunClusterBalancer(const LeaderEpoch& epoch);
 
   // Sets whether to enable or disable the cluster balancer, on demand.
   void SetLoadBalancerEnabled(bool is_enabled) { is_enabled_ = is_enabled; }
+
+  // Applies one change to the shared state. Only the processing thread of the cluster balancer
+  // queue calls this.
+  void ApplyQueueItem(const ClusterBalancerItem& item) EXCLUDES(shared_state_mutex_);
 
   // Tiered storage, tests only: age every awaiting-report entry past the task deadline.
   void TEST_ExpireTierMigrationsAwaitingReport();
@@ -142,10 +152,10 @@ class ClusterLoadBalancer {
   // Indirection methods to CatalogManager that we override in the subclasses (or testing).
   //
 
-  void InitializeTSDescriptors();
-
-  // Get the list of all TSDescriptors.
-  virtual void GetAllDescriptors(TSDescriptorVector* ts_descs) const;
+  // Prepares global_state_ for a pass. The balancer keeps the state, which the queue's processing
+  // thread keeps up to date, and clears only the data of one pass. The mocked balancer makes a new
+  // state.
+  virtual void PrepareGlobalStateForPass(bool initialize_ts_descs);
 
   virtual std::optional<std::reference_wrapper<const TabletInfoPtr>> GetTabletInfo(
       const TabletId& id) const;
@@ -161,7 +171,8 @@ class ClusterLoadBalancer {
       int* pending_remove_replica_tasks,
       int* pending_stepdown_leader_tasks);
 
-  // Wrapper around CatalogManager::GetPendingTasks so it can be mocked by TestLoadBalancer.
+  // The real balancer keeps the task maps up to date and only tracks the pending tasks of the
+  // table here. The mocked balancer fills the maps.
   virtual void GetPendingTasks(const TableInfoPtr& table,
                                TabletToTabletServerMap* add_replica_tasks,
                                TabletToTabletServerMap* remove_replica_tasks,
@@ -189,10 +200,6 @@ class ClusterLoadBalancer {
   //
   // Higher level methods and members.
   //
-
-  // Resets the global_state_ object, and the map of per-table states.
-  virtual void ResetGlobalState(bool initialize_ts_descs = true);
-
 
   // Resets the pointer state_ to point to the correct table's state.
   virtual void ResetTableStatePtr(const TableId& table_id, Options* options = nullptr);
@@ -230,8 +237,6 @@ class ClusterLoadBalancer {
 
   // Methods for load preparation, called by ClusterLoadBalancer while analyzing tablets and
   // building the initial state.
-
-  virtual void InitTablespaceManager();
 
   // If a tablet is under-replicated, or has certain placements that have less than the minimum
   // required number of replicas, we need to add extra tablets to its peer set.
@@ -308,6 +313,9 @@ class ClusterLoadBalancer {
 
   Result<std::optional<TabletId>> GetTabletToMove(
       const TabletServerId& from_ts, const TabletServerId& to_ts);
+  // `from_ts` has a tablet that passes the checks of GetTabletToMove that do not look at the
+  // target tablet server.
+  bool HasTabletToMoveFrom(const TabletServerId& from_ts);
 
   // Issue the change config and modify the in-memory state for adding or moving a replica on the
   // specified tablet server.
@@ -336,15 +344,18 @@ class ClusterLoadBalancer {
   Status PopulateReplicationInfo(
       const scoped_refptr<TableInfo>& table, const ReplicationInfoPB& replication_info);
 
-  // Returns the read only placement info from placement_uuid_.
-  const PlacementInfoPB& GetReadOnlyPlacementFromUuid(
+  // Sets the placement of table_state from replication_info, for a cluster of this type and
+  // placement uuid.
+  static void SetPlacement(
+      PerTableLoadState* table_state, ReplicaType type, const std::string& placement_uuid,
+      const ReplicationInfoPB& replication_info);
+
+  // Sets affinitized_zones_ of the table state.
+  void PopulatePreferredZones(
+      PerTableLoadState* table_state, const TableInfo& table,
       const ReplicationInfoPB& replication_info) const;
 
   virtual const PlacementInfoPB& GetLiveClusterPlacementInfo() const;
-
-  void AddTSIfBlacklisted(
-      const std::shared_ptr<TSDescriptor>& ts_desc, const BlacklistPB& blacklist,
-      const bool leader_blacklist);
 
   //
   // Generic load information methods.
@@ -369,13 +380,134 @@ class ClusterLoadBalancer {
   // estimated_data_to_balance_bytes metrics; the algorithm does not use it.
   Result<size_t> EstimateTableLoadDifference() const;
 
-  std::unordered_map<TableId, std::unique_ptr<PerTableLoadState>> per_table_states_;
+  using PerTableStates = std::unordered_map<TableId, std::unique_ptr<PerTableLoadState>>;
+
+  // One cluster the balancer balances: the live cluster or a read replica cluster.
+  struct ClusterState {
+    ReplicaType type = ReplicaType::kLive;
+    // The options of the current run of the cluster. The table states point to it.
+    Options options;
+    // Before per_table_states_: a table state takes itself out of the sets when it goes away.
+    ClusterTableSets table_sets;
+    PerTableStates per_table_states_;
+  };
+
+  // The clusters by placement uuid. The queue's processing thread adds and erases the entries.
+  std::map<std::string, ClusterState> clusters_ GUARDED_BY(shared_state_mutex_);
+  // The cluster of the current run. It points to an entry of clusters_.
+  ClusterState* cluster_ = nullptr;
+
+  PerTableStates& per_table_states() { return cluster_->per_table_states_; }
+
+  // The queue's processing thread keeps one state for each primary table in each cluster. A run
+  // clears and fills the states of the tables it balances.
+  void AddTableState(
+      const std::string& placement_uuid, ClusterState* cluster, const TableId& table_id)
+      REQUIRES(shared_state_mutex_);
+  // Gives the table state the cluster it is in (PerTableLoadState::SetCluster).
+  void SetTableStateCluster(
+      const std::string& placement_uuid, const ClusterState& cluster,
+      PerTableLoadState* table_state) REQUIRES(shared_state_mutex_);
+  void UpdateTableStateClusters() REQUIRES(shared_state_mutex_);
+  // The tablet server is live or dead now: each table state takes it into sorted_load_ or out.
+  void UpdateSortedLoadMember(const TabletServerId& ts_uuid) REQUIRES(shared_state_mutex_);
+  void EraseTableState(const TableId& table_id) REQUIRES(shared_state_mutex_);
+
+  // Sets the placement of the table's state in the cluster, if the cluster has one, from
+  // queue_tablespace_manager_ and queue_cluster_replication_info_.
+  void SetTablePlacement(
+      const std::string& placement_uuid, ClusterState* cluster,
+      const scoped_refptr<TableInfo>& table) REQUIRES(shared_state_mutex_);
+
   // The state of the table load in the cluster, as far as this run of the algorithm is concerned.
-  // It points to the appropriate object in per_table_states_.
+  // It points to the appropriate object in per_table_states().
   PerTableLoadState* state_ = nullptr;
 
   std::unique_ptr<GlobalLoadState> global_state_;
   std::unique_ptr<PerRunState> per_run_state_;
+
+  // Adds the tablet server to or removes it from the blacklist sets of the shared state.
+  // Returns true if the tablet server went on or off a blacklist.
+  bool UpdateSharedBlacklists(const TSDescriptorPtr& ts_desc) REQUIRES(shared_state_mutex_);
+
+  // One function for each ClusterBalancerItemType. ApplyQueueItem calls the function at the index
+  // of the item type in kApplyFunctions.
+  using ApplyFunction = void (ClusterLoadBalancer::*)(const ClusterBalancerItem& item);
+  static const std::array<ApplyFunction, kElementsInClusterBalancerItemType> kApplyFunctions;
+  void ApplyTServersReset(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyTServerRegistered(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyTServerRemoved(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyTServerFaultyDriveChanged(const ClusterBalancerItem& item)
+      REQUIRES(shared_state_mutex_);
+  void ApplyTServerDiskChanged(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyPendingDeleteAdded(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyPendingDeleteCleared(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyBlacklistsChanged(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyDriveAwareChanged(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyBecameLeader(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyTabletStateChanged(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyTabletRemoved(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  // Sets CBTabletMetadata::is_split_parent of the tablet in the states of its table.
+  void UpdateSplitParentFlag(const TabletId& tablet_id) REQUIRES(shared_state_mutex_);
+  // The placement uuid of the live cluster.
+  std::string LivePlacementUuid() REQUIRES(shared_state_mutex_);
+  // The placement that the replicas of a cluster are tested against. `type` and
+  // `placement_uuid` come in as the ones of the cluster.
+  virtual void GetClusterPlacement(
+      ReplicaType* type, std::string* placement_uuid, std::string* live_placement_uuid)
+      REQUIRES(shared_state_mutex_);
+  // These tablet servers went on or off a blacklist of the global state.
+  void BlacklistedTServersChanged(const std::vector<TabletServerId>& ts_uuids)
+      REQUIRES(shared_state_mutex_);
+  // Set the replica state (PerTableLoadState::SetTabletReplicaState) in the states of the table
+  // of: the tablet, the tablets with a replica on the tablet server, on a dead tablet server, on
+  // any tablet server.
+  void UpdateTabletReplicaState(const TabletId& tablet_id) REQUIRES(shared_state_mutex_);
+  void UpdateTabletsOfTServer(const TabletServerId& ts_uuid) REQUIRES(shared_state_mutex_);
+  void UpdateTabletsOfDeadTServers() REQUIRES(shared_state_mutex_);
+  void UpdateTabletsOfAllTServers() REQUIRES(shared_state_mutex_);
+  void ApplyTabletReplicasChanged(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyTaskAdded(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyTaskRemoved(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyTServerDead(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyTServerBack(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  // The tablet server is dead or back: updates GlobalLoadState::dead_tservers_, the replica
+  // state of the tablets with a replica on it, and the sorted lists.
+  void TServerLivenessChanged(const TabletServerId& ts_uuid) REQUIRES(shared_state_mutex_);
+  void ApplyTServerQuiet(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyTServerNotQuiet(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  // Puts the tablet server into GlobalLoadState::quiet_tservers_ or takes it out. A quiet tablet
+  // server is in no sorted_leader_load_.
+  void SetTServerQuiet(const TSDescriptorPtr& ts_desc, bool quiet) REQUIRES(shared_state_mutex_);
+  void ApplyTabletMapAdded(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyTabletMapErased(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyTableAdded(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyTableErased(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyTableStateChanged(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyClusterChanged(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyClusterRemoved(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyTablespacesChanged(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyTransactionTablesUsePreferredZonesChanged(const ClusterBalancerItem& item)
+      REQUIRES(shared_state_mutex_);
+  void ApplyLeaderStepDownFailed(const ClusterBalancerItem& item) REQUIRES(shared_state_mutex_);
+  void ApplyLeaderStepDownFailureExpired(const ClusterBalancerItem& item)
+      REQUIRES(shared_state_mutex_);
+  void ApplyReplicationFactorChanged(const ClusterBalancerItem& item)
+      REQUIRES(shared_state_mutex_);
+
+  bool HasSharedTServer(const TabletServerId& ts_uuid) REQUIRES(shared_state_mutex_);
+
+  // The one mutex of the shared state: global_state_ and the two blacklists below. The queue's
+  // processing thread holds it to apply an item. A pass holds it from start to end and works on
+  // global_state_ directly.
+  mutable std::mutex shared_state_mutex_;
+  BlacklistPB shared_server_blacklist_ GUARDED_BY(shared_state_mutex_);
+  BlacklistPB shared_leader_blacklist_ GUARDED_BY(shared_state_mutex_);
+
+  // The inputs of the placement of a table, from the last kTablespacesChanged and kClusterChanged
+  // items. They stay when the master becomes the leader again.
+  std::shared_ptr<YsqlTablespaceManager> queue_tablespace_manager_ GUARDED_BY(shared_state_mutex_);
+  ReplicationInfoPB queue_cluster_replication_info_ GUARDED_BY(shared_state_mutex_);
 
   // The catalog manager of the Master that actually has the Tablet and TS state. The object is not
   // managed by this class, but by the Master's unique_ptr.
@@ -386,8 +518,6 @@ class ClusterLoadBalancer {
   scoped_refptr<AtomicGauge<uint32_t>> blacklisted_leaders_metric_;
   scoped_refptr<AtomicGauge<uint32_t>> total_table_load_difference_metric_;
   scoped_refptr<AtomicGauge<uint64_t>> estimated_data_to_balance_bytes_metric_;
-
-  std::shared_ptr<YsqlTablespaceManager> tablespace_manager_;
 
   friend class LoadBalancerMockedBase;
 
@@ -403,12 +533,18 @@ class ClusterLoadBalancer {
   // making moves.
   void ReportUnusualClusterBalancerState() const;
 
-  Result<std::optional<LeaderMoveDetails>> GetLeaderToMove(
-      const std::vector<TabletServerId>& sorted_leader_load);
-
-  virtual void SetBlacklistAndPendingDeleteTS();
+  Result<std::optional<LeaderMoveDetails>> GetLeaderToMove(const SortedLeaderLoad& leader_set);
 
   void TrackTask(const std::shared_ptr<RetryingRpcTask>& task);
+
+  // Add a task to, or remove it from, the kept task list and the task maps of the table's state in
+  // each cluster. The caller holds shared_state_mutex_: a handler of the queue, or the run.
+  void AddPendingTask(
+      ClusterBalancerTaskType task_type, const TableId& table_id, const TabletId& tablet_id,
+      const TabletServerId& ts_uuid,
+      const std::shared_ptr<RetryingRpcTask>& task) NO_THREAD_SAFETY_ANALYSIS;
+  void RemovePendingTask(
+      const TableId& table_id, const RetryingRpcTask* task) NO_THREAD_SAFETY_ANALYSIS;
 
   struct UnderReplicatedTabletInfo {
     TabletId tablet_id;
@@ -452,16 +588,30 @@ class ClusterLoadBalancer {
   typedef rw_spinlock LockType;
   mutable LockType mutex_;
 
-  // Maintains a list of all tables for whom cluster balancing has been skipped.
-  // Currently for consumption by components outside the cluster balancer.
-  // Protected by a readers-writers lock. Only the cluster balancer writes to it.
-  // Other components such as test, admin UI, etc. should
-  // ideally read from it using a shared_lock<>.
-  std::vector<scoped_refptr<TableInfo>> skipped_tables_ GUARDED_BY(mutex_);
-  // Internal to cluster balancer structure to keep track of skipped tables.
-  // skipped_tables_ is set at the end of each cluster balancer run using
-  // skipped_tables_per_run_.
-  std::vector<scoped_refptr<TableInfo>> skipped_tables_per_run_;
+  // The tables that a run leaves out, and why: SkipLoadBalancing, or the tablespace information
+  // does not have the placement of the table yet. The events of the table and of the tablespaces
+  // keep the entries (UpdateTableSkip); a run only reads them.
+  enum class TableSkipReason { kSkipLoadBalancing, kNoPlacement };
+  std::unordered_map<TableId, TableSkipReason> event_skipped_tables_
+      GUARDED_BY(shared_state_mutex_);
+  // Sets the entry of the table in event_skipped_tables_, and whether the global loads count
+  // the table.
+  void UpdateTableSkip(const TableInfoPtr& table) REQUIRES(shared_state_mutex_);
+  // Clears the data that the last run left in the table states.
+  void ResetRunData() REQUIRES(shared_state_mutex_);
+  // The run leaves the table out, with a warning.
+  void SkipTableForRun(const TableInfoPtr& table, const std::string& message)
+      REQUIRES(shared_state_mutex_);
+  // Brings the metrics of the tables of the current cluster up to date and adds them to the
+  // metrics of the run.
+  void AddClusterMetrics() REQUIRES(shared_state_mutex_);
+  void AddTabletsToTableState(
+      const std::string& placement_uuid, const ClusterState& cluster,
+      PerTableLoadState* table_state) REQUIRES(shared_state_mutex_);
+
+  // The tables the cluster balancer skips (SkipLoadBalancing). The queue's processing thread adds
+  // and erases the entries. For components outside the cluster balancer (tests, admin UI).
+  std::map<TableId, TableInfoPtr> skipped_tables_ GUARDED_BY(mutex_);
 
   void UpdatePerRunMetrics();
 

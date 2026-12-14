@@ -187,8 +187,7 @@ class AreLeadersOnPreferredOnlyTest : public MiniClusterTestWithClient<MiniClust
 
   void SetTransactionsTablesUsePreferredZonesFlag(bool use_preferred_zones) {
     if (FLAGS_transaction_tables_use_preferred_zones != use_preferred_zones) {
-      ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_tables_use_preferred_zones) =
-          use_preferred_zones;
+      ASSERT_OK(SET_FLAG(transaction_tables_use_preferred_zones, use_preferred_zones));
       WaitForLoadBalanceCompletion();
     }
   }

@@ -229,6 +229,16 @@ auto GetTServerTabletsByDrive(bool drive_aware, const CBTabletServerMetadata& fr
   return all_tablets;
 }
 
+// Both tablet servers are in the same placement block of the table. The same answer as the
+// comparison of TSDescriptor::generate_placement_id of the two blocks.
+bool SamePlacementBlock(
+    const std::optional<CloudInfoPB>& a, const std::optional<CloudInfoPB>& b) {
+  return a.has_value() && b.has_value() &&
+         a->placement_cloud() == b->placement_cloud() &&
+         a->placement_region() == b->placement_region() &&
+         a->placement_zone() == b->placement_zone();
+}
+
 // Returns sorted list of pair tablet id and path on to_ts.
 std::vector<std::pair<TabletId, std::string>> GetLeadersOnTSToMove(
     bool drive_aware, const std::set<TabletId>& leaders, const CBTabletServerMetadata& to_ts_meta) {
@@ -272,7 +282,7 @@ std::vector<std::pair<TabletId, std::string>> GetLeadersOnTSToMove(
   do { \
     LOG_AND_COUNT_WARNING( \
         vlog_level, ClusterBalancerWarningType::kSkipTableLoadBalancing, warn_msg); \
-    global_state_->num_tablets_in_skipped_tables_ += (table)->TabletCount(IncludeInactive::kTrue); \
+    global_state_->SetTableSkipped((table)->id(), (table)->TabletCount(IncludeInactive::kTrue)); \
   } while (false)
 
 ReplicationInfoPB ClusterLoadBalancer::GetTableReplicationInfo(const TableInfoPtr& table) const {
@@ -280,48 +290,82 @@ ReplicationInfoPB ClusterLoadBalancer::GetTableReplicationInfo(const TableInfoPt
   return catalog_manager_->GetTableReplicationInfoWithDefault(table);
 }
 
-void ClusterLoadBalancer::InitTablespaceManager() {
-  tablespace_manager_ = catalog_manager_->GetTablespaceManager();
-}
-
 Status ClusterLoadBalancer::PopulateReplicationInfo(
     const scoped_refptr<TableInfo>& table, const ReplicationInfoPB& replication_info) {
+  SetPlacement(
+      state_, state_->options_->type, state_->options_->placement_uuid, replication_info);
+  PopulatePreferredZones(state_, *table, replication_info);
+  return Status::OK();
+}
 
+void ClusterLoadBalancer::SetPlacement(
+    PerTableLoadState* table_state, ReplicaType type, const std::string& placement_uuid,
+    const ReplicationInfoPB& replication_info) {
   bool has_read_replicas = true;
-  if (state_->options_->type == ReplicaType::kLive) {
-    state_->placement_.CopyFrom(replication_info.live_replicas());
+  PlacementInfoPB no_placement;
+  const PlacementInfoPB* placement = &no_placement;
+  if (type == ReplicaType::kLive) {
+    placement = &replication_info.live_replicas();
   } else {
     // Replaces an unreachable branch: ReplicaType has two values.
-    CHECK(state_->options_->type == ReplicaType::kReadOnly);
+    CHECK(type == ReplicaType::kReadOnly);
     if (replication_info.read_replicas_size() == 0) {
       // The table has no read replicas configured. Set num_replicas to 0 so that any existing
       // read replicas are detected as over-replicated and removed. This handles the case where
       // a table is moved to a tablespace without read replica placement.
       has_read_replicas = false;
-      state_->placement_.Clear();
-      state_->placement_.set_num_replicas(0);
+      no_placement.set_num_replicas(0);
     } else {
-      state_->placement_.CopyFrom(GetReadOnlyPlacementFromUuid(replication_info));
+      placement = CatalogManagerUtil::FindReadReplicaPlacement(replication_info, placement_uuid);
+      CHECK(placement != nullptr) << "No read replica placement in "
+                                  << replication_info.ShortDebugString();
     }
   }
   // Apply default replication factor if not set, but only if the table has read replicas
   // configured (i.e., we don't want to override an explicit 0 setting).
-  if (state_->placement_.num_replicas() == 0 && has_read_replicas) {
-    state_->placement_.set_num_replicas(FLAGS_replication_factor);
-  }
-  if (state_->placement_.placement_blocks().empty()) {
-    // Wildcard placement matches all tservers.
-    state_->placement_.add_placement_blocks()->CopyFrom(PlacementBlockPB());
-  }
-  state_->CachePlacementBlockMaxReplicas();
+  table_state->SetPlacement(*placement, placement->num_replicas() == 0 && has_read_replicas);
+}
 
-  bool is_txn_table = table->GetTableType() == TRANSACTION_STATUS_TABLE_TYPE;
-  state_->use_preferred_zones_ = !is_txn_table || FLAGS_transaction_tables_use_preferred_zones;
-  if (state_->use_preferred_zones_) {
-    GetAllAffinitizedZones(replication_info, &state_->affinitized_zones_);
+void ClusterLoadBalancer::SetTablePlacement(
+    const std::string& placement_uuid, ClusterState* cluster,
+    const scoped_refptr<TableInfo>& table) {
+  auto it = cluster->per_table_states_.find(table->id());
+  if (it == cluster->per_table_states_.end()) {
+    return;
   }
+  // Same as CatalogManager::GetTableReplicationInfoWithDefault.
+  const auto replication_info = ResultToValue(
+      CatalogManagerUtil::GetTableReplicationInfo(
+          table, queue_tablespace_manager_, queue_cluster_replication_info_),
+      queue_cluster_replication_info_);
+  it->second->SetHasReadReplicaPlacement(replication_info.read_replicas_size() > 0);
+  SetPlacement(it->second.get(), cluster->type, placement_uuid, replication_info);
+  PopulatePreferredZones(it->second.get(), *table, replication_info);
+}
 
-  return Status::OK();
+void ClusterLoadBalancer::PopulatePreferredZones(
+    PerTableLoadState* table_state, const TableInfo& table,
+    const ReplicationInfoPB& replication_info) const {
+  auto& affinitized_zones = table_state->affinitized_zones_;
+  affinitized_zones.clear();
+  if (table.GetTableType() != TRANSACTION_STATUS_TABLE_TYPE ||
+      global_state_->transaction_tables_use_preferred_zones_) {
+    GetAllAffinitizedZones(replication_info, &affinitized_zones);
+  }
+  if (VLOG_IS_ON(2)) {
+    std::stringstream out;
+    out << "affinitized_zones for table " << table_state->table_id_ << ": [";
+    for (size_t i = 0; i < affinitized_zones.size(); ++i) {
+      out << "priority " << i << ": [";
+      for (const auto& zone : affinitized_zones[i]) {
+        out << zone.ShortDebugString() << ", ";
+      }
+      out << "], ";
+    }
+    out << "]";
+    VLOG(2) << out.str();
+  }
+  table_state->AffinitizedZonesChanged();
 }
 
 size_t ClusterLoadBalancer::get_total_wrong_placement() const {
@@ -359,14 +403,18 @@ Result<size_t> ClusterLoadBalancer::EstimateTableLoadDifference() const {
   // parent is not estimated.
   TsTableLoadMap current_loads;
   TSDescriptorVector valid_ts_descs;
-  for (const auto& ts_uuid : state_->sorted_load_) {
+  for (const auto& entry : state_->sorted_load_) {
+    const auto& ts_uuid = entry.ts_uuid;
     current_loads[ts_uuid] = state_->GetLoad(ts_uuid);
     if (!global_state_->blacklisted_servers_.contains(ts_uuid)) {
-      valid_ts_descs.push_back(state_->per_ts_meta_.at(ts_uuid).descriptor);
+      valid_ts_descs.push_back(state_->TsDesc(ts_uuid));
     }
   }
+  // placement_ has no number of replicas when the table uses FLAGS_replication_factor.
+  auto placement = state_->placement_;
+  placement.set_num_replicas(state_->num_replicas());
   const auto goal_loads = VERIFY_RESULT(CalculateOptimalLoadDistribution(
-      valid_ts_descs, state_->placement_, current_loads,
+      valid_ts_descs, placement, current_loads,
       state_->num_running_tablets_ - state_->num_split_parents_));
   VLOG(2) << "Table " << state_->table_id_ << " current_loads: " << AsString(current_loads);
   VLOG(2) << "Table " << state_->table_id_ << " goal_loads:    " << AsString(goal_loads);
@@ -382,7 +430,7 @@ size_t ClusterLoadBalancer::get_total_under_replication() const {
 }
 
 size_t ClusterLoadBalancer::get_total_starting_tablets() const {
-  return global_state_->total_starting_tablets_;
+  return global_state_->TotalStartingTablets();
 }
 
 int ClusterLoadBalancer::get_total_running_tablets() const {
@@ -398,8 +446,806 @@ ClusterLoadBalancer::ClusterLoadBalancer(CatalogManager* cm)
     : random_(GetRandomSeed32()),
       is_enabled_(FLAGS_enable_load_balancing),
       activity_buffer_(FLAGS_load_balancer_num_idle_runs) {
-  ResetGlobalState(false /* initialize_ts_descs */);
+  global_state_ = std::make_unique<GlobalLoadState>();
+  per_run_state_ = std::make_unique<PerRunState>();
+  global_state_->keeps_table_sets_ = true;
+  // The same as the first tablespace manager of the catalog manager, which comes with no item.
+  queue_tablespace_manager_ = std::make_shared<YsqlTablespaceManager>(nullptr, nullptr);
+  global_state_->drive_aware_ = FLAGS_load_balancer_drive_aware;
+  global_state_->transaction_tables_use_preferred_zones_ =
+      FLAGS_transaction_tables_use_preferred_zones;
   catalog_manager_ = cm;
+}
+
+bool ClusterLoadBalancer::UpdateSharedBlacklists(const TSDescriptorPtr& ts_desc) {
+  const auto& ts_uuid = ts_desc->permanent_uuid();
+  auto is_on_blacklist = [&ts_desc](const BlacklistPB& blacklist) {
+    return std::ranges::any_of(
+        blacklist.hosts(), [&ts_desc](const auto& hp) { return ts_desc->IsRunningOn(hp); });
+  };
+  auto set_member = [&ts_uuid](std::set<TabletServerId>& servers, bool member) {
+    return member ? servers.insert(ts_uuid).second : servers.erase(ts_uuid) > 0;
+  };
+  const bool blacklist_changed = set_member(
+      global_state_->blacklisted_servers_,
+      is_on_blacklist(shared_server_blacklist_) || ts_desc->has_faulty_drive());
+  const bool leader_blacklist_changed = set_member(
+      global_state_->leader_blacklisted_servers_, is_on_blacklist(shared_leader_blacklist_));
+  return blacklist_changed || leader_blacklist_changed;
+}
+
+// The function for each action, in the order of ClusterBalancerItemType.
+const std::array<ClusterLoadBalancer::ApplyFunction, kElementsInClusterBalancerItemType>
+    ClusterLoadBalancer::kApplyFunctions = {
+  &ClusterLoadBalancer::ApplyTServersReset,
+  &ClusterLoadBalancer::ApplyTServerRegistered,
+  &ClusterLoadBalancer::ApplyTServerRemoved,
+  &ClusterLoadBalancer::ApplyTServerFaultyDriveChanged,
+  &ClusterLoadBalancer::ApplyTServerDiskChanged,
+  &ClusterLoadBalancer::ApplyPendingDeleteAdded,
+  &ClusterLoadBalancer::ApplyPendingDeleteCleared,
+  &ClusterLoadBalancer::ApplyBlacklistsChanged,
+  &ClusterLoadBalancer::ApplyDriveAwareChanged,
+  &ClusterLoadBalancer::ApplyBecameLeader,
+  &ClusterLoadBalancer::ApplyTabletStateChanged,
+  &ClusterLoadBalancer::ApplyTabletRemoved,
+  &ClusterLoadBalancer::ApplyTabletReplicasChanged,
+  &ClusterLoadBalancer::ApplyTaskAdded,
+  &ClusterLoadBalancer::ApplyTaskRemoved,
+  &ClusterLoadBalancer::ApplyTServerDead,
+  &ClusterLoadBalancer::ApplyTServerBack,
+  &ClusterLoadBalancer::ApplyTabletMapAdded,
+  &ClusterLoadBalancer::ApplyTabletMapErased,
+  &ClusterLoadBalancer::ApplyTableAdded,
+  &ClusterLoadBalancer::ApplyTableErased,
+  &ClusterLoadBalancer::ApplyTableStateChanged,
+  &ClusterLoadBalancer::ApplyClusterChanged,
+  &ClusterLoadBalancer::ApplyClusterRemoved,
+  &ClusterLoadBalancer::ApplyTablespacesChanged,
+  &ClusterLoadBalancer::ApplyTransactionTablesUsePreferredZonesChanged,
+  &ClusterLoadBalancer::ApplyLeaderStepDownFailed,
+  &ClusterLoadBalancer::ApplyLeaderStepDownFailureExpired,
+  &ClusterLoadBalancer::ApplyReplicationFactorChanged,
+  &ClusterLoadBalancer::ApplyTServerQuiet,
+  &ClusterLoadBalancer::ApplyTServerNotQuiet,
+};
+
+void ClusterLoadBalancer::ApplyQueueItem(const ClusterBalancerItem& item) {
+  const auto index = static_cast<size_t>(std::to_underlying(item.type));
+  if (index >= kApplyFunctions.size()) {
+    LOG(DFATAL) << "Unknown cluster balancer queue item type " << index;
+    return;
+  }
+  std::lock_guard lock(shared_state_mutex_);
+  // A change of a global load moves the tablet server in the sorted sets of every table. The
+  // items only record the tablet server; it moves one time when no item waits, or when a run
+  // starts.
+  global_state_->SetDeferGlobalLoadChanges(true);
+  (this->*kApplyFunctions[index])(item);
+  if (catalog_manager_->cluster_balancer_queue().NoItemWaits()) {
+    global_state_->SetDeferGlobalLoadChanges(false);
+  }
+}
+
+bool ClusterLoadBalancer::HasSharedTServer(const TabletServerId& ts_uuid) {
+  return global_state_->ts_descs_.contains(ts_uuid);
+}
+
+void ClusterLoadBalancer::ApplyTServersReset(const ClusterBalancerItem& item) {
+  auto& state = *global_state_;
+  state.ts_descs_.clear();
+  state.blacklisted_servers_.clear();
+  state.leader_blacklisted_servers_.clear();
+  state.pending_deletes_.clear();
+  state.ClearTabletServers();
+  state.dead_tservers_.clear();
+  state.quiet_tservers_.clear();
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    for (auto& [table_id, table_state] : cluster.per_table_states_) {
+      table_state->ClearTabletServers();
+    }
+  }
+}
+
+void ClusterLoadBalancer::ApplyTServerRegistered(const ClusterBalancerItem& item) {
+  auto& state = *global_state_;
+  const auto& ts_uuid = item.ts->permanent_uuid();
+  state.ts_descs_[ts_uuid] = item.ts;
+  // pending_deletes_ has entries only for tablet servers with a pending delete.
+  auto pending_deletes = item.ts->TabletsPendingDeletion();
+  if (pending_deletes.empty()) {
+    state.pending_deletes_.erase(ts_uuid);
+  } else {
+    state.pending_deletes_[ts_uuid] = std::move(pending_deletes);
+  }
+  state.SetTabletServerPlacement(ts_uuid, item.ts->placement_uuid());
+  uint64_t disk_used_bytes = 0;
+  uint64_t disk_capacity_bytes = 0;
+  for (const auto& [_, path_metrics] : item.ts->path_metrics()) {
+    disk_used_bytes += path_metrics.used_space;
+    disk_capacity_bytes += path_metrics.total_space;
+  }
+  state.SetDiskSpace(ts_uuid, disk_used_bytes, disk_capacity_bytes);
+  UpdateSharedBlacklists(item.ts);
+  // The quiet timer of the tablet server starts at its next heartbeat.
+  if (item.ts->TimeSinceHeartbeat().ToMilliseconds() >=
+          FLAGS_leader_balance_unresponsive_timeout_ms) {
+    state.quiet_tservers_.insert(ts_uuid);
+  } else {
+    state.quiet_tservers_.erase(ts_uuid);
+  }
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    for (auto& [table_id, table_state] : cluster.per_table_states_) {
+      table_state->SetTsDescriptor(item.ts);
+      table_state->TabletServerChanged(ts_uuid);
+    }
+  }
+  // The placement uuid of the tablet server can be a new one.
+  global_state_->UpdateDeadTServer(ts_uuid);
+  UpdateTabletsOfTServer(ts_uuid);
+}
+
+void ClusterLoadBalancer::ApplyTServerRemoved(const ClusterBalancerItem& item) {
+  auto& state = *global_state_;
+  const auto& ts_uuid = item.ts->permanent_uuid();
+  auto it = state.ts_descs_.find(ts_uuid);
+  // A tablet server that registered again after this removal has a newer descriptor here.
+  if (it == state.ts_descs_.end() || it->second != item.ts) {
+    return;
+  }
+  state.ts_descs_.erase(it);
+  state.blacklisted_servers_.erase(ts_uuid);
+  state.leader_blacklisted_servers_.erase(ts_uuid);
+  state.pending_deletes_.erase(ts_uuid);
+  state.quiet_tservers_.erase(ts_uuid);
+  state.RemoveTabletServer(ts_uuid);
+  // Takes the tablets out of the entries of the tablet server, which keeps the totals right.
+  global_state_->UpdateDeadTServer(ts_uuid);
+  UpdateTabletsOfTServer(ts_uuid);
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    for (auto& [table_id, table_state] : cluster.per_table_states_) {
+      table_state->per_ts_meta_.erase(ts_uuid);
+      table_state->TabletServerChanged(ts_uuid);
+    }
+  }
+}
+
+void ClusterLoadBalancer::ApplyTServerFaultyDriveChanged(const ClusterBalancerItem& item) {
+  if (HasSharedTServer(item.ts->permanent_uuid()) && UpdateSharedBlacklists(item.ts)) {
+    BlacklistedTServersChanged({item.ts->permanent_uuid()});
+  }
+}
+
+void ClusterLoadBalancer::BlacklistedTServersChanged(
+    const std::vector<TabletServerId>& ts_uuids) {
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    for (auto& [table_id, table_state] : cluster.per_table_states_) {
+      table_state->BlacklistChanged();
+      for (const auto& ts_uuid : ts_uuids) {
+        table_state->UpdateSortedLeaderLoadMember(ts_uuid);
+      }
+    }
+  }
+  for (const auto& ts_uuid : ts_uuids) {
+    global_state_->UpdateDeadTServer(ts_uuid);
+    UpdateTabletsOfTServer(ts_uuid);
+  }
+}
+
+std::string ClusterLoadBalancer::LivePlacementUuid() {
+  for (const auto& [placement_uuid, cluster] : clusters_) {
+    if (cluster.type == ReplicaType::kLive) {
+      return placement_uuid;
+    }
+  }
+  return "";
+}
+
+void ClusterLoadBalancer::UpdateTabletsOfTServer(const TabletServerId& ts_uuid) {
+  if (const auto* tablets = global_state_->TabletsOf(ts_uuid)) {
+    for (const auto& tablet_id : *tablets) {
+      UpdateTabletReplicaState(tablet_id);
+    }
+  }
+}
+
+void ClusterLoadBalancer::GetClusterPlacement(
+    ReplicaType* type, std::string* placement_uuid, std::string* live_placement_uuid) {
+  *live_placement_uuid = LivePlacementUuid();
+}
+
+void ClusterLoadBalancer::UpdateTabletReplicaState(const TabletId& tablet_id) {
+  const auto& table_id = global_state_->TableOfTablet(tablet_id);
+  for (auto& [cluster_uuid, cluster] : clusters_) {
+    auto it = cluster.per_table_states_.find(table_id);
+    if (it == cluster.per_table_states_.end()) {
+      continue;
+    }
+    auto type = cluster.type;
+    auto placement_uuid = cluster_uuid;
+    std::string live_placement_uuid;
+    GetClusterPlacement(&type, &placement_uuid, &live_placement_uuid);
+    it->second->SetTabletReplicaState(
+        tablet_id,
+        global_state_->TabletReplicaState(tablet_id, type, placement_uuid, live_placement_uuid));
+  }
+}
+
+void ClusterLoadBalancer::ApplyTServerDiskChanged(const ClusterBalancerItem& item) {
+  if (HasSharedTServer(item.ts->permanent_uuid())) {
+    global_state_->SetDiskSpace(
+        item.ts->permanent_uuid(), item.disk_used_bytes, item.disk_capacity_bytes);
+  }
+}
+
+void ClusterLoadBalancer::ApplyPendingDeleteAdded(const ClusterBalancerItem& item) {
+  if (HasSharedTServer(item.ts_uuid)) {
+    global_state_->pending_deletes_[item.ts_uuid].insert(item.tablet_id);
+  }
+}
+
+void ClusterLoadBalancer::ApplyPendingDeleteCleared(const ClusterBalancerItem& item) {
+  auto it = global_state_->pending_deletes_.find(item.ts_uuid);
+  if (it != global_state_->pending_deletes_.end() && it->second.erase(item.tablet_id) > 0 &&
+      it->second.empty()) {
+    global_state_->pending_deletes_.erase(it);
+  }
+}
+
+void ClusterLoadBalancer::ApplyBlacklistsChanged(const ClusterBalancerItem& item) {
+  shared_server_blacklist_ = item.server_blacklist;
+  shared_leader_blacklist_ = item.leader_blacklist;
+  std::vector<TabletServerId> changed;
+  for (const auto& [ts_uuid, ts_desc] : global_state_->ts_descs_) {
+    if (UpdateSharedBlacklists(ts_desc)) {
+      changed.push_back(ts_uuid);
+    }
+  }
+  BlacklistedTServersChanged(changed);
+}
+
+void ClusterLoadBalancer::ApplyDriveAwareChanged(const ClusterBalancerItem& item) {
+  global_state_->drive_aware_ = item.flag;
+}
+
+void ClusterLoadBalancer::ApplyTransactionTablesUsePreferredZonesChanged(
+    const ClusterBalancerItem& item) {
+  global_state_->transaction_tables_use_preferred_zones_ = item.flag;
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    for (const auto& table : per_run_state_->tables_.GetPrimaryTables()) {
+      if (table->GetTableType() == TRANSACTION_STATUS_TABLE_TYPE) {
+        SetTablePlacement(placement_uuid, &cluster, table);
+      }
+    }
+  }
+}
+
+void ClusterLoadBalancer::ApplyBecameLeader(const ClusterBalancerItem& item) {
+  global_state_->ClearTablets();
+  per_run_state_->tablet_map_.clear();
+  per_run_state_->tables_.Clear();
+  state_ = nullptr;
+  cluster_ = nullptr;
+  clusters_.clear();
+  event_skipped_tables_.clear();
+  global_state_->pending_tasks_.clear();
+  std::lock_guard l(mutex_);
+  skipped_tables_.clear();
+}
+
+void ClusterLoadBalancer::ApplyClusterChanged(const ClusterBalancerItem& item) {
+  auto [it, added] = clusters_.try_emplace(item.placement_uuid);
+  it->second.type = item.flag ? ReplicaType::kLive : ReplicaType::kReadOnly;
+  queue_cluster_replication_info_ = item.replication_info;
+  for (const auto& table : per_run_state_->tables_.GetPrimaryTables()) {
+    if (added) {
+      AddTableState(it->first, &it->second, table->id());
+    }
+    SetTablePlacement(it->first, &it->second, table);
+  }
+  // The live cluster can be another one now.
+  UpdateTableStateClusters();
+  UpdateTabletsOfAllTServers();
+}
+
+void ClusterLoadBalancer::UpdateTabletsOfDeadTServers() {
+  for (const auto& ts_uuid : global_state_->dead_tservers_) {
+    UpdateTabletsOfTServer(ts_uuid);
+  }
+}
+
+void ClusterLoadBalancer::UpdateTabletsOfAllTServers() {
+  for (const auto& [ts_uuid, _] : global_state_->ts_descs_) {
+    UpdateTabletsOfTServer(ts_uuid);
+  }
+}
+
+void ClusterLoadBalancer::ApplyTablespacesChanged(const ClusterBalancerItem& item) {
+  queue_tablespace_manager_ = item.tablespace_manager;
+  const auto tables = per_run_state_->tables_.GetPrimaryTables();
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    for (const auto& table : tables) {
+      SetTablePlacement(placement_uuid, &cluster, table);
+    }
+  }
+  for (const auto& table : tables) {
+    UpdateTableSkip(table);
+  }
+}
+
+void ClusterLoadBalancer::UpdateTableSkip(const TableInfoPtr& table) {
+  const auto& table_id = table->id();
+  if (SkipLoadBalancing(*table)) {
+    event_skipped_tables_[table_id] = TableSkipReason::kSkipLoadBalancing;
+    global_state_->SetTableCounted(table_id, false);
+    global_state_->SetTableSkipped(table_id, 0);
+  } else if (queue_tablespace_manager_->NeedsRefreshToFindTablePlacement(table)) {
+    event_skipped_tables_[table_id] = TableSkipReason::kNoPlacement;
+    global_state_->SetTableCounted(table_id, false);
+  } else {
+    event_skipped_tables_.erase(table_id);
+    global_state_->SetTableCounted(table_id, true);
+    global_state_->SetTableSkipped(table_id, 0);
+  }
+  const bool skipped = event_skipped_tables_.contains(table_id);
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    auto it = cluster.per_table_states_.find(table_id);
+    if (it != cluster.per_table_states_.end()) {
+      it->second->SetSkippedByEvents(skipped);
+    }
+  }
+}
+
+void ClusterLoadBalancer::ResetRunData() {
+  // All clusters: the table counts and the skipped tablets are per table, not per cluster.
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    for (auto* table_state : cluster.table_sets.run_data) {
+      table_state->tablets_added_.clear();
+      table_state->SetHasReplicasThisRun(false);
+      if (!table_state->skipped_by_run()) {
+        continue;
+      }
+      table_state->SetSkippedByRun(false);
+      if (!event_skipped_tables_.contains(table_state->table_id_)) {
+        global_state_->SetTableCounted(table_state->table_id_, true);
+        global_state_->SetTableSkipped(table_state->table_id_, 0);
+      }
+    }
+    cluster.table_sets.run_data.clear();
+  }
+}
+
+void ClusterLoadBalancer::SkipTableForRun(const TableInfoPtr& table, const std::string& message) {
+  LOG_AND_COUNT_SKIPPED_TABLE(1 /* vlog_level */, table, message);
+  auto it = per_table_states().find(table->id());
+  if (it != per_table_states().end()) {
+    it->second->SetSkippedByRun(true);
+  }
+}
+
+void ClusterLoadBalancer::AddClusterMetrics() {
+  auto& sets = cluster_->table_sets;
+  for (auto* table_state : sets.metrics_changed) {
+    TableRunMetrics metrics;
+    if (!table_state->skipped()) {
+      state_ = table_state;
+      // The estimate of a table is calculated again only after one of its inputs changed.
+      if (!state_->load_estimate_) {
+        state_->load_estimate_ = EstimateTableLoadDifference();
+      }
+      const auto& num_adds = *state_->load_estimate_;
+      if (num_adds.ok()) {
+        metrics.load_difference = *num_adds;
+        metrics.data_to_balance_bytes = *num_adds * state_->average_tablet_size_;
+      } else {
+        YB_LOG_EVERY_N_SECS_OR_VLOG(WARNING, 10, 1)
+            << "No valid load distribution found for table " << state_->table_id_ << ": "
+            << StatusToString(num_adds.status());
+      }
+      metrics.tablets_in_wrong_placement = get_total_wrong_placement();
+      metrics.blacklisted_leaders = get_badly_placed_leaders();
+    }
+    auto& counted = table_state->counted_metrics_;
+    sets.metrics.load_difference += metrics.load_difference - counted.load_difference;
+    sets.metrics.data_to_balance_bytes +=
+        metrics.data_to_balance_bytes - counted.data_to_balance_bytes;
+    sets.metrics.tablets_in_wrong_placement +=
+        metrics.tablets_in_wrong_placement - counted.tablets_in_wrong_placement;
+    sets.metrics.blacklisted_leaders += metrics.blacklisted_leaders - counted.blacklisted_leaders;
+    counted = metrics;
+  }
+  sets.metrics_changed.clear();
+  state_ = nullptr;
+  per_run_state_->total_table_load_difference_ +=
+      narrow_cast<uint32_t>(sets.metrics.load_difference);
+  per_run_state_->estimated_data_to_balance_bytes_ += sets.metrics.data_to_balance_bytes;
+  per_run_state_->tablets_in_wrong_placement_ +=
+      narrow_cast<uint32_t>(sets.metrics.tablets_in_wrong_placement);
+  per_run_state_->blacklisted_leaders_ += narrow_cast<uint32_t>(sets.metrics.blacklisted_leaders);
+}
+
+void ClusterLoadBalancer::SetTableStateCluster(
+    const std::string& placement_uuid, const ClusterState& cluster,
+    PerTableLoadState* table_state) {
+  auto type = cluster.type;
+  auto cluster_placement_uuid = placement_uuid;
+  std::string live_placement_uuid;
+  GetClusterPlacement(&type, &cluster_placement_uuid, &live_placement_uuid);
+  table_state->SetCluster(type, cluster_placement_uuid, live_placement_uuid);
+}
+
+void ClusterLoadBalancer::UpdateTableStateClusters() {
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    for (auto& [table_id, table_state] : cluster.per_table_states_) {
+      SetTableStateCluster(placement_uuid, cluster, table_state.get());
+    }
+  }
+}
+
+void ClusterLoadBalancer::AddTableState(
+    const std::string& placement_uuid, ClusterState* cluster, const TableId& table_id) {
+  auto& table_state = cluster->per_table_states_[table_id];
+  const bool added = !table_state;
+  if (added) {
+    table_state = std::make_unique<PerTableLoadState>(global_state_.get());
+    table_state->table_id_ = table_id;
+    table_state->options_ = &cluster->options;
+    table_state->SetClusterSets(&cluster->table_sets);
+    table_state->SetSkippedByEvents(event_skipped_tables_.contains(table_id));
+    auto tasks_it = global_state_->pending_tasks_.find(table_id);
+    if (tasks_it != global_state_->pending_tasks_.end()) {
+      for (const auto& pending_task : tasks_it->second) {
+        table_state->SetPendingTask(
+            pending_task.task_type, pending_task.tablet_id, pending_task.ts_uuid,
+            true /* added */);
+      }
+    }
+  }
+  SetTableStateCluster(placement_uuid, *cluster, table_state.get());
+  if (added) {
+    AddTabletsToTableState(placement_uuid, *cluster, table_state.get());
+  }
+}
+
+// The events of these tablets came before the table state: do for it what they do.
+void ClusterLoadBalancer::AddTabletsToTableState(
+    const std::string& placement_uuid, const ClusterState& cluster,
+    PerTableLoadState* table_state) {
+  const auto* tablets = global_state_->TabletsOfTable(table_state->table_id_);
+  if (!tablets) {
+    return;
+  }
+  auto type = cluster.type;
+  auto cluster_placement_uuid = placement_uuid;
+  std::string live_placement_uuid;
+  GetClusterPlacement(&type, &cluster_placement_uuid, &live_placement_uuid);
+  for (const auto& tablet_id : *tablets) {
+    if (!global_state_->IsTabletRunning(tablet_id)) {
+      continue;
+    }
+    table_state->AddRunningTablet(tablet_id);
+    table_state->SetTabletReplicaState(
+        tablet_id,
+        global_state_->TabletReplicaState(
+            tablet_id, type, cluster_placement_uuid, live_placement_uuid));
+    const auto replicas = global_state_->TabletReplicas(tablet_id);
+    if (!replicas) {
+      continue;
+    }
+    for (const auto& [ts_uuid, replica] : *replicas) {
+      const auto* ts_placement_uuid = global_state_->PlacementUuidOf(ts_uuid);
+      if (ts_placement_uuid && *ts_placement_uuid == placement_uuid) {
+        table_state->AddTabletServerEntry(ts_uuid);
+      }
+    }
+  }
+}
+
+void ClusterLoadBalancer::EraseTableState(const TableId& table_id) {
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    auto it = cluster.per_table_states_.find(table_id);
+    if (it == cluster.per_table_states_.end()) {
+      continue;
+    }
+    if (state_ == it->second.get()) {
+      state_ = nullptr;
+    }
+    cluster.per_table_states_.erase(it);
+  }
+}
+
+void ClusterLoadBalancer::ApplyClusterRemoved(const ClusterBalancerItem& item) {
+  auto it = clusters_.find(item.placement_uuid);
+  if (it == clusters_.end()) {
+    return;
+  }
+  if (cluster_ == &it->second) {
+    state_ = nullptr;
+    cluster_ = nullptr;
+  }
+  clusters_.erase(it);
+  UpdateTableStateClusters();
+  UpdateTabletsOfAllTServers();
+}
+
+void ClusterLoadBalancer::ApplyTabletStateChanged(const ClusterBalancerItem& item) {
+  const TableId old_table_id = global_state_->TableOfTablet(item.tablet_id);
+  global_state_->SetTabletState(
+      item.tablet_id, item.table_id, item.tablet_running, item.tablet_hidden, item.split_children);
+  // A table's state has an entry for each running tablet of the table.
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    if (old_table_id != item.table_id) {
+      auto old_it = cluster.per_table_states_.find(old_table_id);
+      if (old_it != cluster.per_table_states_.end()) {
+        old_it->second->EraseTablet(item.tablet_id);
+      }
+    }
+    auto it = cluster.per_table_states_.find(item.table_id);
+    if (it == cluster.per_table_states_.end()) {
+      continue;
+    }
+    if (item.tablet_running) {
+      it->second->AddRunningTablet(item.tablet_id);
+    } else {
+      it->second->EraseTablet(item.tablet_id);
+    }
+  }
+  UpdateSplitParentFlag(item.tablet_id);
+  UpdateTabletReplicaState(item.tablet_id);
+  // The parent of a split child depends on the child.
+  if (const auto* parent_id = global_state_->SplitParentOf(item.tablet_id)) {
+    UpdateSplitParentFlag(*parent_id);
+  }
+}
+
+void ClusterLoadBalancer::UpdateSplitParentFlag(const TabletId& tablet_id) {
+  const auto& table_id = global_state_->TableOfTablet(tablet_id);
+  const bool is_split_parent = global_state_->IsSplitParent(tablet_id);
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    auto it = cluster.per_table_states_.find(table_id);
+    if (it != cluster.per_table_states_.end()) {
+      it->second->SetSplitParent(tablet_id, is_split_parent);
+    }
+  }
+  // CBTabletServerMetadata::split_parent_tablets follows the flag.
+  UpdateTabletReplicaState(tablet_id);
+}
+
+void ClusterLoadBalancer::ApplyTabletRemoved(const ClusterBalancerItem& item) {
+  const TableId table_id = global_state_->TableOfTablet(item.tablet_id);
+  global_state_->RemoveTablet(item.tablet_id);
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    auto it = cluster.per_table_states_.find(table_id);
+    if (it != cluster.per_table_states_.end()) {
+      it->second->EraseTablet(item.tablet_id);
+    }
+  }
+  if (const auto* parent_id = global_state_->SplitParentOf(item.tablet_id)) {
+    UpdateSplitParentFlag(*parent_id);
+  }
+}
+
+void ClusterLoadBalancer::ApplyReplicationFactorChanged(const ClusterBalancerItem& item) {
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    for (auto& [table_id, table_state] : cluster.per_table_states_) {
+      table_state->UpdateAllTabletReplicaCounts();
+    }
+  }
+}
+
+void ClusterLoadBalancer::ApplyLeaderStepDownFailed(const ClusterBalancerItem& item) {
+  global_state_->SetLeaderStepDownFailure(item.tablet_id, item.ts_uuid, item.failure_time);
+  const auto& table_id = global_state_->TableOfTablet(item.tablet_id);
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    auto it = cluster.per_table_states_.find(table_id);
+    if (it != cluster.per_table_states_.end()) {
+      it->second->SetLeaderStepDownFailure(item.tablet_id, item.ts_uuid, item.failure_time);
+    }
+  }
+}
+
+void ClusterLoadBalancer::ApplyLeaderStepDownFailureExpired(const ClusterBalancerItem& item) {
+  global_state_->EraseLeaderStepDownFailure(item.tablet_id, item.ts_uuid, item.failure_time);
+  const auto& table_id = global_state_->TableOfTablet(item.tablet_id);
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    auto it = cluster.per_table_states_.find(table_id);
+    if (it != cluster.per_table_states_.end()) {
+      it->second->EraseLeaderStepDownFailure(item.tablet_id, item.ts_uuid, item.failure_time);
+    }
+  }
+}
+
+void ClusterLoadBalancer::ApplyTabletReplicasChanged(const ClusterBalancerItem& item) {
+  global_state_->SetTabletReplicas(item.tablet_id, item.replicas);
+  const auto& table_id = global_state_->TableOfTablet(item.tablet_id);
+  const uint64_t size = global_state_->TabletSize(item.tablet_id);
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    auto it = cluster.per_table_states_.find(table_id);
+    if (it != cluster.per_table_states_.end()) {
+      it->second->SetTabletSize(item.tablet_id, size);
+    }
+  }
+  UpdateTabletReplicaState(item.tablet_id);
+  if (!item.replicas) {
+    return;
+  }
+  // A tablet server that got a replica of a running tablet gets an entry in the table's state of
+  // its cluster.
+  for (const auto& [ts_uuid, replica] : *item.replicas) {
+    const auto* placement_uuid = global_state_->PlacementUuidOf(ts_uuid);
+    if (!placement_uuid) {
+      continue;
+    }
+    auto cluster_it = clusters_.find(*placement_uuid);
+    if (cluster_it == clusters_.end()) {
+      continue;
+    }
+    auto it = cluster_it->second.per_table_states_.find(table_id);
+    if (it != cluster_it->second.per_table_states_.end() &&
+        it->second->per_tablet_meta_.contains(item.tablet_id)) {
+      it->second->AddTabletServerEntry(ts_uuid);
+    }
+  }
+}
+
+void ClusterLoadBalancer::ApplyTaskAdded(const ClusterBalancerItem& item) {
+  global_state_->SetTabletTask(item.tablet_id, item.task_type, item.ts_uuid, true /* added */);
+  // Does nothing for a task of a run, which the run already added.
+  AddPendingTask(item.task_type, item.table_id, item.tablet_id, item.ts_uuid, item.task);
+  UpdateTabletReplicaState(item.tablet_id);
+}
+
+void ClusterLoadBalancer::ApplyTaskRemoved(const ClusterBalancerItem& item) {
+  global_state_->SetTabletTask(item.tablet_id, item.task_type, item.ts_uuid, false /* added */);
+  RemovePendingTask(item.table_id, item.task.get());
+  UpdateTabletReplicaState(item.tablet_id);
+}
+
+void ClusterLoadBalancer::AddPendingTask(
+    ClusterBalancerTaskType task_type, const TableId& table_id, const TabletId& tablet_id,
+    const TabletServerId& ts_uuid,
+    const std::shared_ptr<RetryingRpcTask>& task) {
+  if (!global_state_->AddPendingTask(
+          table_id, {.task_type = task_type, .tablet_id = tablet_id, .ts_uuid = ts_uuid,
+                     .task = task})) {
+    return;
+  }
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    auto it = cluster.per_table_states_.find(table_id);
+    if (it != cluster.per_table_states_.end()) {
+      it->second->SetPendingTask(task_type, tablet_id, ts_uuid, true /* added */);
+    }
+  }
+}
+
+void ClusterLoadBalancer::RemovePendingTask(
+    const TableId& table_id, const RetryingRpcTask* task) {
+  const auto removed = global_state_->RemovePendingTask(table_id, task);
+  if (!removed) {
+    return;
+  }
+  // Another task of the same type for the tablet takes the entry: a finished stepdown can start a
+  // second RemoveServer for a tablet.
+  const bool is_tier = removed->task_type == ClusterBalancerTaskType::kAlterTabletTier;
+  const auto* other = global_state_->FindPendingTask(
+      table_id, removed->task_type, removed->tablet_id, is_tier ? &removed->ts_uuid : nullptr);
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    auto it = cluster.per_table_states_.find(table_id);
+    if (it == cluster.per_table_states_.end()) {
+      continue;
+    }
+    if (other) {
+      it->second->SetPendingTask(
+          other->task_type, other->tablet_id, other->ts_uuid, true /* added */);
+    } else {
+      it->second->SetPendingTask(
+          removed->task_type, removed->tablet_id, removed->ts_uuid, false /* added */);
+    }
+  }
+}
+
+void ClusterLoadBalancer::ApplyTServerDead(const ClusterBalancerItem& item) {
+  TServerLivenessChanged(item.ts->permanent_uuid());
+}
+
+void ClusterLoadBalancer::ApplyTServerBack(const ClusterBalancerItem& item) {
+  TServerLivenessChanged(item.ts->permanent_uuid());
+}
+
+void ClusterLoadBalancer::TServerLivenessChanged(const TabletServerId& ts_uuid) {
+  global_state_->UpdateTabletSetsOf(ts_uuid);
+  global_state_->UpdateDeadTServer(ts_uuid);
+  // The replica state of a tablet also reads the liveness of a blacklisted tablet server, which
+  // is never in dead_tservers_.
+  UpdateTabletsOfTServer(ts_uuid);
+  UpdateSortedLoadMember(ts_uuid);
+}
+
+void ClusterLoadBalancer::ApplyTServerQuiet(const ClusterBalancerItem& item) {
+  SetTServerQuiet(item.ts, true /* quiet */);
+}
+
+void ClusterLoadBalancer::ApplyTServerNotQuiet(const ClusterBalancerItem& item) {
+  SetTServerQuiet(item.ts, false /* quiet */);
+}
+
+void ClusterLoadBalancer::SetTServerQuiet(const TSDescriptorPtr& ts_desc, bool quiet) {
+  const auto& ts_uuid = ts_desc->permanent_uuid();
+  auto it = global_state_->ts_descs_.find(ts_uuid);
+  // A tablet server that registered again has a newer descriptor here, with its own timer.
+  if (it == global_state_->ts_descs_.end() || it->second != ts_desc) {
+    return;
+  }
+  auto& quiet_tservers = global_state_->quiet_tservers_;
+  const bool changed =
+      quiet ? quiet_tservers.insert(ts_uuid).second : quiet_tservers.erase(ts_uuid) > 0;
+  if (!changed) {
+    return;
+  }
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    for (auto& [table_id, table_state] : cluster.per_table_states_) {
+      table_state->UpdateSortedLeaderLoadMember(ts_uuid);
+    }
+  }
+}
+
+void ClusterLoadBalancer::UpdateSortedLoadMember(const TabletServerId& ts_uuid) {
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    for (auto& [table_id, table_state] : cluster.per_table_states_) {
+      table_state->UpdateSortedLoadMember(ts_uuid);
+    }
+  }
+}
+
+void ClusterLoadBalancer::ApplyTabletMapAdded(const ClusterBalancerItem& item) {
+  per_run_state_->tablet_map_[item.tablet->tablet_id()] = item.tablet;
+}
+
+void ClusterLoadBalancer::ApplyTabletMapErased(const ClusterBalancerItem& item) {
+  per_run_state_->tablet_map_.erase(item.tablet_id);
+}
+
+void ClusterLoadBalancer::ApplyTableAdded(const ClusterBalancerItem& item) {
+  per_run_state_->tables_.AddOrReplace(item.table);
+  // A run gets only primary tables.
+  if (item.table->IsSecondaryTable()) {
+    EraseTableState(item.table->id());
+    event_skipped_tables_.erase(item.table->id());
+    return;
+  }
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    AddTableState(placement_uuid, &cluster, item.table->id());
+    SetTablePlacement(placement_uuid, &cluster, item.table);
+  }
+  UpdateTableSkip(item.table);
+  // A new table state does not have the tablets of the table that are on a dead tablet server.
+  UpdateTabletsOfDeadTServers();
+}
+
+void ClusterLoadBalancer::ApplyTableErased(const ClusterBalancerItem& item) {
+  per_run_state_->tables_.Erase(item.table_id);
+  EraseTableState(item.table_id);
+  event_skipped_tables_.erase(item.table_id);
+  std::lock_guard l(mutex_);
+  skipped_tables_.erase(item.table_id);
+}
+
+void ClusterLoadBalancer::ApplyTableStateChanged(const ClusterBalancerItem& item) {
+  // A run does not get colocated user tables, so they are not in the list of skipped tables.
+  if (item.table->IsSecondaryTable()) {
+    return;
+  }
+  for (auto& [placement_uuid, cluster] : clusters_) {
+    SetTablePlacement(placement_uuid, &cluster, item.table);
+  }
+  UpdateTableSkip(item.table);
+  const bool skip = SkipLoadBalancing(*item.table);
+  std::lock_guard l(mutex_);
+  if (skip) {
+    skipped_tables_[item.table->id()] = item.table;
+  } else {
+    skipped_tables_.erase(item.table->id());
+  }
 }
 
 // Reduce remaining_tasks by pending_tasks value, after sanitizing inputs.
@@ -415,7 +1261,10 @@ void set_remaining(T pending_tasks, T* remaining_tasks) {
 }
 
 // Needed as we have a unique_ptr to the forward declared PerTableLoadState class.
-ClusterLoadBalancer::~ClusterLoadBalancer() = default;
+ClusterLoadBalancer::~ClusterLoadBalancer() {
+  // A table state takes itself out of the global state when it is destroyed.
+  clusters_.clear();
+}
 
 void ClusterLoadBalancer::InitMetrics() {
   is_load_balancing_enabled_metric_ = METRIC_is_load_balancing_enabled.Instantiate(
@@ -438,100 +1287,134 @@ void ClusterLoadBalancer::TrackTask(const std::shared_ptr<RetryingRpcTask>& task
 //  - Things that are printed at most once per run can be at any level >= 1
 //  - Things that are printed at most once per table per run can be at any level >= 2
 //  - Things that are printed multiple times per table per run can be at any level >= 3
-void ClusterLoadBalancer::RunClusterBalancerWithOptions(
-    Options* options, const std::vector<TableInfoPtr>& tables, const TabletInfoMap& tablet_map) {
-  // Replaces an unreachable branch: the two callers pass the options of the run.
-  CHECK(options != nullptr);
-  if (!IsLoadBalancerEnabled()) {
-    YB_LOG_EVERY_N_SECS_OR_VLOG(INFO, 10, 1) << "Cluster balancing is not enabled.";
+void ClusterLoadBalancer::RunClusterBalancerWithOptions(const std::string& placement_uuid) {
+  VLOG(1) << "Running cluster balancer";
+
+  auto cluster_it = clusters_.find(placement_uuid);
+  if (cluster_it == clusters_.end()) {
+    // The cluster was removed after the run took the list of clusters.
     return;
   }
-  AtomicFlagSleepMs(&FLAGS_TEST_load_balancer_wait_ms);
-  VLOG(1) << "Running cluster balancer";
-  VLOG(2) << "Cluster balancer options: " << options->ToString();
-
-  ResetGlobalState();
-
-  if (!FLAGS_transaction_tables_use_preferred_zones) {
-    VLOG(1) << "FLAGS_transaction_tables_use_preferred_zones is not set. "
-            << "Transaction tables will not respect leadership affinity.";
+  cluster_ = &cluster_it->second;
+  // The flags give the limits of the run. The table states keep a pointer to the object.
+  auto& options = cluster_->options;
+  std::destroy_at(&options);
+  std::construct_at(&options);
+  options.type = cluster_->type;
+  options.placement_uuid = placement_uuid;
+  options.live_placement_uuid.clear();
+  for (const auto& [uuid, cluster] : clusters_) {
+    if (cluster.type == ReplicaType::kLive) {
+      options.live_placement_uuid = uuid;
+    }
   }
+  VLOG(2) << "Cluster balancer options: " << options.ToString();
+  const auto tables = per_run_state_->tables_.GetPrimaryTables();
+  VLOG(1) << "Global state before analyzing tablets: "  << global_state_->ToString();
+  global_state_->pass_placement_uuid_ = options.type == ReplicaType::kLive
+      ? options.live_placement_uuid : options.placement_uuid;
 
-  InitTablespaceManager();
+  VLOG_IF(1, !FLAGS_transaction_tables_use_preferred_zones)
+      << "FLAGS_transaction_tables_use_preferred_zones is not set. "
+      << "Transaction tables will not respect leadership affinity.";
 
-  int remaining_adds = options->kMaxConcurrentAdds;
-  int remaining_removals = options->kMaxConcurrentRemovals;
-  int remaining_leader_moves = options->kMaxConcurrentLeaderMoves;
+  int remaining_adds = options.kMaxConcurrentAdds;
+  int remaining_removals = options.kMaxConcurrentRemovals;
+  int remaining_leader_moves = options.kMaxConcurrentLeaderMoves;
 
-  // Loop over all tables to get the count of pending tasks.
-  // Whether any analyzed table's placement names a storage tier, for the tier step's loop guard.
-  bool any_tiered_placement = false;
   int pending_add_replica_tasks = 0;
   int pending_remove_replica_tasks = 0;
   int pending_stepdown_leader_tasks = 0;
 
-  // Set blacklist upfront since per table states require it.
-  // Also, set tservers that have pending deletes.
-  SetBlacklistAndPendingDeleteTS();
+  // The events keep which tables a run takes (PerTableLoadState::skipped). What is left for the
+  // run is below; none of it goes over all tables.
+  ResetRunData();
 
-  for (const auto& table : tables) {
-    if (SkipLoadBalancing(*table)) {
-      // Populate the list of tables for which LB has been skipped
-      // in LB's internal vector.
-      skipped_tables_per_run_.push_back(table);
-      continue;
-    }
-    const TableId& table_id = table->id();
-
-    if (PREDICT_FALSE(table_id == FLAGS_TEST_load_balancer_skip_table_id)) {
-      LOG_AND_COUNT_SKIPPED_TABLE(
-          1 /* vlog_level */, table,
+  const std::string test_skip_table_id = FLAGS_TEST_load_balancer_skip_table_id;
+  if (PREDICT_FALSE(!test_skip_table_id.empty())) {
+    const auto table = per_run_state_->tables_.FindTableOrNull(test_skip_table_id);
+    if (table && !event_skipped_tables_.contains(test_skip_table_id)) {
+      SkipTableForRun(
+          table,
           Format("Skipping cluster balancing for table $0 as requested by "
-                 "FLAGS_TEST_load_balancer_skip_table_id", table_id));
+                 "FLAGS_TEST_load_balancer_skip_table_id", test_skip_table_id));
+      global_state_->SetTableCounted(test_skip_table_id, false);
+    }
+  }
+
+  for (const auto& [table_id, reason] : event_skipped_tables_) {
+    if (reason != TableSkipReason::kNoPlacement) {
       continue;
     }
-
-    if (tablespace_manager_->NeedsRefreshToFindTablePlacement(table)) {
-      // Placement information was not present in catalog manager cache. This is probably a
-      // recently created table, skip cluster balancing for now, hopefully by the next run,
-      // the background task in the catalog manager will pick up the placement information
-      // for this table from the PG catalog tables.
-      // TODO(deepthi) Keep track of the number of times this happens, take appropriate action
-      // if placement stays missing over period of time.
-      LOG_AND_COUNT_SKIPPED_TABLE(
-          1 /* vlog_level */, table,
-          Format("Skipping cluster balancing for table $0 as its placement information is not "
-                 "available yet", table_id));
+    const auto table = per_run_state_->tables_.FindTableOrNull(table_id);
+    if (!table) {
       continue;
     }
+    // Placement information was not present in catalog manager cache. This is probably a
+    // recently created table, skip cluster balancing for now, hopefully by the next run,
+    // the background task in the catalog manager will pick up the placement information
+    // for this table from the PG catalog tables.
+    // TODO(deepthi) Keep track of the number of times this happens, take appropriate action
+    // if placement stays missing over period of time.
+    LOG_AND_COUNT_SKIPPED_TABLE(
+        1 /* vlog_level */, table,
+        Format("Skipping cluster balancing for table $0 as its placement information is not "
+               "available yet", table_id));
+  }
 
-    const auto replication_info = GetTableReplicationInfo(table);
-    VLOG(2) << Format("Replication info for table $0: $1", table_id,
-        replication_info.ShortDebugString());
+  // A table with no read replica placement and no replica in this read replica cluster has
+  // nothing to balance here: its state is skipped until a run finds a replica.
+  // The mocked balancer does not keep the replicas of the tablets in the global state.
+  if (options.type == ReplicaType::kReadOnly && global_state_->keeps_table_sets_) {
+    for (const auto& table_id : global_state_->TablesWithReplicasIn(
+             options.placement_uuid, options.live_placement_uuid)) {
+      const auto state_it = per_table_states().find(table_id);
+      if (state_it != per_table_states().end() &&
+          !state_it->second->has_read_replica_placement_) {
+        state_it->second->SetHasReplicasThisRun(true);
+      }
+    }
+  }
 
-    ResetTableStatePtr(table_id, options);
+  // Whether the placement of a table of the run names a storage tier, for the tier step's loop
+  // guard.
+  bool any_tiered_placement = false;
+  if (FLAGS_enable_tiered_storage) {
+    for (const auto& [table_id, table_state] : per_table_states()) {
+      if (!table_state->skipped() && !table_state->placement_.storage_tier().empty()) {
+        any_tiered_placement = true;
+        break;
+      }
+    }
+  }
 
-    // Replaces an unreachable branch: PopulateReplicationInfo has no error return.
-    CHECK_OK(PopulateReplicationInfo(table, replication_info));
-
-    InitializeTSDescriptors();
-
+  // Only a table with a pending task of the cluster balancer has something to count. The task
+  // events keep the list.
+  for (const auto& [table_id, pending_tasks] : global_state_->pending_tasks_) {
+    const auto state_it = per_table_states().find(table_id);
+    if (state_it == per_table_states().end() || state_it->second->skipped()) {
+      continue;
+    }
+    const auto table = per_run_state_->tables_.FindTableOrNull(table_id);
+    if (!table) {
+      continue;
+    }
+    state_ = state_it->second.get();
     Status s = CountPendingTasks(table,
                                  &pending_add_replica_tasks,
                                  &pending_remove_replica_tasks,
                                  &pending_stepdown_leader_tasks);
     if (!s.ok()) {
       // Found uninitialized ts_meta, so don't load balance this table yet.
-      per_table_states_.erase(table_id);
-      LOG_AND_COUNT_SKIPPED_TABLE(
-          1 /* vlog_level */, table,
+      SkipTableForRun(
+          table,
           Format("Skipping cluster balancing for table $0: $1", table_id, StatusToString(s)));
+      global_state_->SetTableCounted(table_id, false);
       continue;
     }
     VLOG(2) << "Table " << table_id << " has " << pending_add_replica_tasks << " pending adds, "
             << pending_remove_replica_tasks << " pending removes, "
             << pending_stepdown_leader_tasks << " pending leader stepdowns";
-    any_tiered_placement = any_tiered_placement || !state_->placement_.storage_tier().empty();
   }
 
   if (pending_add_replica_tasks + pending_remove_replica_tasks + pending_stepdown_leader_tasks> 0) {
@@ -554,42 +1437,45 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
   // smoothly.
   ReportUnusualClusterBalancerState();
 
-  // Loop over all tables to analyze the global and per-table load.
-  for (const auto& table : tables) {
-    if (SkipLoadBalancing(*table)) {
+  const auto skip_after_error = [this](PerTableLoadState* table_state, const Status& status)
+      REQUIRES(shared_state_mutex_) {
+    const auto table = per_run_state_->tables_.FindTableOrNull(table_state->table_id_);
+    if (!table) {
+      table_state->SetSkippedByRun(true);
+      return;
+    }
+    SkipTableForRun(
+        table,
+        Format("Skipping cluster balancing for table $0: $1", table->id(),
+               StatusToString(status)));
+  };
+
+  // Only a table with a tablet in one of the sets of CheckTablets has something to check.
+  const std::vector<PerTableLoadState*> tables_to_check(
+      cluster_->table_sets.to_check.begin(), cluster_->table_sets.to_check.end());
+  for (auto* table_state : tables_to_check) {
+    if (table_state->skipped()) {
       continue;
     }
-
-    auto it = per_table_states_.find(table->id());
-    if (it == per_table_states_.end()) {
-      // If the table state doesn't exist, it was not fully initialized in the previous iteration.
-      VLOG(2) << "Unable to find the state for table " << table->id() << ". Skipping.";
-      continue;
+    const auto status = table_state->CheckTablets();
+    if (!status.ok()) {
+      skip_after_error(table_state, status);
     }
-    state_ = it->second.get();
-
-    // Prepare the in-memory structures.
-    auto handle_analyze_tablets = AnalyzeTablets(table);
-    if (!handle_analyze_tablets.ok()) {
-      LOG_AND_COUNT_SKIPPED_TABLE(
-          1 /* vlog_level */, table,
-          Format("Skipping cluster balancing for table $0: $1", table->id(),
-                 StatusToString(handle_analyze_tablets)));
-      per_table_states_.erase(table->id());
-      continue;
-    }
-
-    auto num_adds = EstimateTableLoadDifference();
-    if (num_adds.ok()) {
-      per_run_state_->total_table_load_difference_ += *num_adds;
-      per_run_state_->estimated_data_to_balance_bytes_ += *num_adds * state_->average_tablet_size_;
-    } else {
-      YB_LOG_EVERY_N_SECS_OR_VLOG(WARNING, 10, 1) << "No valid load distribution found for table "
-          << table->id() << ": " << StatusToString(num_adds.status());
-    }
-    per_run_state_->tablets_in_wrong_placement_ += get_total_wrong_placement();
-    per_run_state_->blacklisted_leaders_ += get_badly_placed_leaders();
   }
+
+  // Only a table with a pending task has tasks to apply.
+  for (const auto& [table_id, pending_tasks] : global_state_->pending_tasks_) {
+    const auto state_it = per_table_states().find(table_id);
+    if (state_it == per_table_states().end() || state_it->second->skipped()) {
+      continue;
+    }
+    const auto status = state_it->second->ApplyPendingTasks();
+    if (!status.ok()) {
+      skip_after_error(state_it->second.get(), status);
+    }
+  }
+
+  AddClusterMetrics();
 
   VLOG(1) << "Global state after analyzing all tablets: " << global_state_->ToString();
   TEST_SYNC_POINT("ClusterLoadBalancer::RunClusterBalancer:AnalysisDone");
@@ -607,13 +1493,13 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
   // every table for them: while some analyzed placement names a tier and the cap has room, and
   // while there are awaiting-report entries, which only a visit keeps alive
   // (PruneTierMigrationsAwaitingReport). An untiered cluster keeps the early break.
-  const auto tier_step_pending = [this, options, any_tiered_placement] {
+  const auto tier_step_pending = [this, &options, any_tiered_placement] {
     if (!FLAGS_enable_tiered_storage) {
       return false;
     }
     return (any_tiered_placement &&
-            global_state_->total_tier_migrations_in_flight_ <
-                options->kMaxConcurrentTierMigrations) ||
+            global_state_->TotalTierMigrationsInFlight() <
+                options.kMaxConcurrentTierMigrations) ||
            !tier_migrations_awaiting_report_.empty();
   };
 
@@ -624,22 +1510,15 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
         !tier_step_pending()) {
       break;
     }
-    if (SkipLoadBalancing(*table)) {
-      continue;
-    }
 
-    auto it = per_table_states_.find(table->id());
-    if (it == per_table_states_.end()) {
+    auto it = per_table_states().find(table->id());
+    if (it == per_table_states().end() || it->second->skipped()) {
       // If the table state doesn't exist, it didn't get analyzed by the previous iteration.
       VLOG(2) << "Unable to find table state for table " << table->id()
               << ". Skipping cluster balancing execution";
       continue;
     }
     state_ = it->second.get();
-
-    // We may have modified global loads, so we need to reset this state's load.
-    state_->SortLoad();
-    state_->SortLeaderLoad();
 
     VLOG(2) << "Per table state for table: " << table->id() << ", " << state_->ToString();
     VLOG(2) << "Global state: " << global_state_->ToString();
@@ -760,48 +1639,23 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
         tservers_low_on_disk.size(), FLAGS_load_balancer_min_free_disk_space_pct,
         AsString(tservers_low_on_disk));
   }
-
-  // Update the list of tables the cluster balancer skipped this run.
-  {
-    std::lock_guard l(mutex_);
-    skipped_tables_ = skipped_tables_per_run_;
-  }
-  global_state_->activity_info_.run_end_time_ = MonoTime::Now();
-
-  // Two interesting cases when updating can_perform_global_operations_ state:
-  // If we previously couldn't balance global load, but now nothing is in flight for the tables
-  // this run did not skip, enable global balancing.
-  // If we previously could balance global load, but now the LB is busy, then it is busy balancing
-  // global load or doing other operations (remove, etc.). In this case, we keep global balancing
-  // enabled up until we perform a non-global balancing move (see GetLoadToMove() and
-  // GetLeaderToMove()).
-  // Warnings do not keep global balancing disabled, unless
-  // FLAGS_load_balancer_allow_global_balancing_with_warnings is false. Tables the run skipped
-  // are missing from the global load counts, MinGlobalLoadVarianceToBalance() accounts for them
-  // for tablet moves.
-  // TODO(julien) some small improvements can be made here, such as ignoring leader stepdown
-  // tasks.
-  can_perform_global_operations_ |= global_state_->activity_info_.CanPerformGlobalMoves();
-
-  // TODO(asrivastava): Once we have instrumentation for which bottleneck we are hitting, we could
-  // add a check here to verify that either:
-  // 1. Every pair of non-blacklisted tservers with the same placement have the same load.
-  // 2. We are hitting some bottleneck.
-  activity_buffer_.RecordActivity(std::move(global_state_->activity_info_));
 }
 
 std::vector<ClusterLoadBalancer::UnderReplicatedTabletInfo>
 ClusterLoadBalancer::CollectUnderReplicatedTablets() {
   std::vector<UnderReplicatedTabletInfo> under_replicated_tablets;
-  // Order doesn't matter since we sort later, so we can iterate over the map directly.
-  for (const auto& [table_id, state] : per_table_states_) {
+  // Order doesn't matter since we sort later. Only these tables have a tablet to add here.
+  for (auto* state : cluster_->table_sets.missing_replicas) {
+    if (state->skipped()) {
+      continue;
+    }
     for (const auto& tablet_id : state->tablets_missing_replicas_) {
       const auto& tablet_meta = state->per_tablet_meta_[tablet_id];
       if (tablet_meta.leader_uuid.empty()) {
         // If the tablet doesn't have a leader, then we are unable to balance it.
         continue;
       }
-      under_replicated_tablets.emplace_back(tablet_id, tablet_meta.NumReplicas(), state.get());
+      under_replicated_tablets.emplace_back(tablet_id, tablet_meta.NumReplicas(), state);
     }
   }
   // Sort by number of replicas, so we focus on tablets with fewer replicas first.
@@ -823,9 +1677,6 @@ void ClusterLoadBalancer::ProcessUnderReplicatedTablets(
           << "Skipping adding replicas. Only leader balancing table " << state_->table_id_;
       continue;
     }
-    // Perform a sort to handle any global changes from previous underreplicated adds.
-    state_->SortLoad();
-
     auto handle_add = HandleAddIfMissingPlacement(under_replicated_tablet.tablet_id, &out_to_ts);
     if (handle_add.ok() && *handle_add) {
       --remaining_adds;
@@ -843,52 +1694,76 @@ void ClusterLoadBalancer::ProcessUnderReplicatedTablets(
 }
 
 void ClusterLoadBalancer::RunClusterBalancer(const LeaderEpoch& epoch) {
-  // The balancer works on a copy, so that it does not hold mutex_.
-  std::vector<TableInfoPtr> tables;
-  TabletInfoMap tablet_map;
+  catalog_manager_->cluster_balancer_queue().WaitForItemsAdded();
+  RunClusterBalancerPass(epoch);
+}
+
+void ClusterLoadBalancer::RunClusterBalancerPass(const LeaderEpoch& epoch) {
+  AtomicFlagSleepMs(&FLAGS_TEST_load_balancer_wait_ms);
+  per_run_state_->ResetCounters();
   if (!IsLoadBalancerEnabled()) {
     YB_LOG_EVERY_N_SECS_OR_VLOG(INFO, 10, 1) << "Cluster balancing is not enabled.";
     // The per-run metrics go to zero while balancing is off.
-    per_run_state_ = std::make_unique<PerRunState>(tablet_map);
     UpdatePerRunMetrics();
     return;
   }
-  {
-    CatalogManager::SharedLock lock(catalog_manager_->mutex_);
-    auto tables_it = catalog_manager_->tables_->GetPrimaryTables();
-    tables = std::vector(std::begin(tables_it), std::end(tables_it));
-    tablet_map = *catalog_manager_->tablet_map_;
-  }
   epoch_ = epoch;
   ++tier_migration_run_;
-  SysClusterConfigEntryPB config = CHECK_RESULT(catalog_manager_->GetClusterConfig());
 
-  std::unique_ptr<Options> options_unique_ptr =
-      std::make_unique<Options>();
-  Options* options_ent = options_unique_ptr.get();
-  // First, we load balance the live cluster.
-  options_ent->type = ReplicaType::kLive;
-  if (config.replication_info().live_replicas().has_placement_uuid()) {
-    options_ent->placement_uuid = config.replication_info().live_replicas().placement_uuid();
-    options_ent->live_placement_uuid = options_ent->placement_uuid;
-  } else {
-    options_ent->placement_uuid = "";
-    options_ent->live_placement_uuid = "";
+  // One activity record for the run: every cluster writes into it. Only this thread reads and
+  // writes it, so it needs no lock.
+  PrepareGlobalStateForPass(true /* initialize_ts_descs */);
+  global_state_->current_time_ = MonoTime::Now();
+  // First, we load balance the live cluster. Then, we balance all read-only clusters.
+  {
+    // One lock for the whole run: the run works on the shared state directly, and the queue's
+    // processing thread waits until every cluster is done.
+    std::lock_guard shared_state_lock(shared_state_mutex_);
+    // The moves that the queue's processing thread did not do yet. The run then moves a tablet
+    // server at each change, because it reads the sorted sets.
+    global_state_->SetDeferGlobalLoadChanges(false);
+    std::vector<std::string> placement_uuids;
+    for (auto type : {ReplicaType::kLive, ReplicaType::kReadOnly}) {
+      for (const auto& [placement_uuid, cluster] : clusters_) {
+        if (cluster.type == type) {
+          placement_uuids.push_back(placement_uuid);
+        }
+      }
+    }
+    for (const auto& placement_uuid : placement_uuids) {
+      RunClusterBalancerWithOptions(placement_uuid);
+    }
+    if (IsLoadBalancerEnabled()) {
+      PruneTierMigrationsAwaitingReport();
+    }
   }
-  per_run_state_ = std::make_unique<PerRunState>(tablet_map);
-  RunClusterBalancerWithOptions(options_ent, tables, tablet_map);
 
-  // Then, we balance all read-only clusters.
-  options_ent->type = ReplicaType::kReadOnly;
-  for (int i = 0; i < config.replication_info().read_replicas_size(); i++) {
-    const PlacementInfoPB& read_only_cluster = config.replication_info().read_replicas(i);
-    options_ent->placement_uuid = read_only_cluster.placement_uuid();
-    RunClusterBalancerWithOptions(options_ent, tables, tablet_map);
-  }
+  global_state_->activity_info_.run_end_time_ = MonoTime::Now();
 
-  if (IsLoadBalancerEnabled()) {
-    PruneTierMigrationsAwaitingReport();
-  }
+  // Two interesting cases when updating can_perform_global_operations_ state:
+  // If we previously couldn't balance global load, but now nothing is in flight for the tables
+  // this run did not skip, enable global balancing.
+  // If we previously could balance global load, but now the LB is busy, then it is busy balancing
+  // global load or doing other operations (remove, etc.). In this case, we keep global balancing
+  // enabled up until we perform a non-global balancing move (see GetLoadToMove() and
+  // GetLeaderToMove()).
+  // Warnings do not keep global balancing disabled, unless
+  // FLAGS_load_balancer_allow_global_balancing_with_warnings is false. Tables the run skipped
+  // are missing from the global load counts, MinGlobalLoadVarianceToBalance() accounts for them
+  // for tablet moves.
+  // TODO(julien) some small improvements can be made here, such as ignoring leader stepdown
+  // tasks.
+  can_perform_global_operations_ |= global_state_->activity_info_.CanPerformGlobalMoves();
+  VLOG(1) << "Run ended: nothing in flight "
+          << global_state_->activity_info_.CanPerformGlobalMoves() << ", remote bootstraps "
+          << global_state_->activity_info_.has_ongoing_remote_bootstraps_
+          << ", global moves allowed " << can_perform_global_operations_;
+
+  // TODO(asrivastava): Once we have instrumentation for which bottleneck we are hitting, we could
+  // add a check here to verify that either:
+  // 1. Every pair of non-blacklisted tservers with the same placement have the same load.
+  // 2. We are hitting some bottleneck.
+  activity_buffer_.RecordActivity(std::move(global_state_->activity_info_));
   UpdatePerRunMetrics();
 }
 
@@ -941,123 +1816,33 @@ void ClusterLoadBalancer::ReportMetrics() {
 }
 
 void ClusterLoadBalancer::ReportUnusualClusterBalancerState() const {
-  for (const auto& ts_desc : global_state_->ts_descs_) {
-    // Report if any ts has a pending delete.
-    if (ts_desc->HasTabletDeletePending()) {
-      LOG(INFO) << Format("tablet server $0 has a pending delete for tablets $1",
-                          ts_desc->permanent_uuid(), ts_desc->PendingTabletDeleteToString());
-    }
+  // Report if any ts has a pending delete.
+  for (const auto& [ts_uuid, tablet_ids] : global_state_->pending_deletes_) {
+    LOG(INFO) << Format("tablet server $0 has a pending delete for tablets $1",
+                        ts_uuid, yb::ToString(tablet_ids));
   }
-}
-
-void ClusterLoadBalancer::ResetGlobalState(bool initialize_ts_descs) {
-  per_table_states_.clear();
-  global_state_ = std::make_unique<GlobalLoadState>();
-  global_state_->drive_aware_ = FLAGS_load_balancer_drive_aware;
-  if (initialize_ts_descs) {
-    // Only call GetAllDescriptors once for a LB run, and then cache it in global_state_.
-    GetAllDescriptors(&global_state_->ts_descs_);
-  }
-  VLOG(1) << "Global state before analyzing tablets: "  << global_state_->ToString();
-  skipped_tables_per_run_.clear();
 }
 
 void ClusterLoadBalancer::ResetTableStatePtr(const TableId& table_id, Options* options) {
-  auto table_state = std::make_unique<PerTableLoadState>(global_state_.get());
+  auto& table_state = per_table_states()[table_id];
+  if (table_state) {
+    // The data of one run. The events keep the rest.
+    table_state->tablets_added_.clear();
+    table_state->SetSkippedByRun(false);
+  } else {
+    LOG(DFATAL) << "No state for table " << table_id;
+    table_state = std::make_unique<PerTableLoadState>(global_state_.get());
+    table_state->table_id_ = table_id;
+  }
   table_state->options_ = options;
   state_ = table_state.get();
-  per_table_states_[table_id] = std::move(table_state);
-
-  state_->table_id_ = table_id;
 }
 
 Status ClusterLoadBalancer::AnalyzeTablets(const TableInfoPtr& table) {
-  auto tablets = VERIFY_RESULT_PREPEND(
-      table->GetTabletsIncludeInactive(), "Skipping table " + table->id() + " due to error: ");
-  state_->num_running_tablets_ = 0;
-  size_t total_tablet_size = 0;
-  // Running split parents that are not hidden, with the ids of their children.
-  std::vector<std::pair<TabletId, std::vector<TabletId>>> split_parents;
-
-  // Loop over tablet map to register the load that is already live in the cluster.
-  for (const auto& tablet : tablets) {
-    bool tablet_running = false;
-    {
-      auto tablet_lock = tablet->LockForRead();
-
-      // Replaces an unreachable branch: a tablet gets its table when it is created.
-      CHECK(tablet->table());
-      tablet_running = tablet_lock->is_running();
-      if (tablet_running && !tablet_lock->is_hidden() &&
-          tablet_lock->pb.split_tablet_ids_size() > 0) {
-        const auto& child_ids = tablet_lock->pb.split_tablet_ids();
-        split_parents.emplace_back(
-            tablet->id(), std::vector<TabletId>(child_ids.begin(), child_ids.end()));
-      }
-    }
-
-    // This is from the perspective of the CatalogManager and the on-disk, persisted
-    // SysCatalogStatePB. What this means is that this tablet was properly created as part of a
-    // CreateTable and the information was sent to the initial set of TS and the tablet got to an
-    // initial running state.
-    //
-    // This is different from the individual, per-TS state of the tablet, which can vary based on
-    // the TS itself. The tablet can be registered as RUNNING, as far as the CatalogManager is
-    // concerned, but just be underreplicated, and have some TS currently bootstrapping instances
-    // of the tablet.
-    if (tablet_running) {
-      state_->num_running_tablets_++;
-      RETURN_NOT_OK(state_->UpdateTablet(tablet.get()));
-      total_tablet_size += state_->per_tablet_meta_[tablet->id()].size;
-    }
-  }
-  // Flag only the parents with at least one running child (present in per_tablet_meta_).
-  for (const auto& [parent_id, child_ids] : split_parents) {
-    if (std::ranges::any_of(child_ids, [this](const auto& child_id) {
-          return state_->per_tablet_meta_.contains(child_id);
-        })) {
-      VLOG(3) << "Split parent " << parent_id
-              << " has a running child, excluding it from the load";
-      state_->MarkAsSplitParent(parent_id);
-    }
-  }
-  state_->average_tablet_size_ =
-      state_->num_running_tablets_ == 0 ?  0 : total_tablet_size / state_->num_running_tablets_;
-  state_->SetInitialized();
-
-  // Once we've analyzed both the tablet server information as well as the tablets, we can sort the
-  // load and are ready to apply the cluster balancing rules.
-  state_->SortLoad();
-
-  // Since leader load is only needed to rebalance leaders, we keep the sorting separate.
-  state_->SortLeaderLoad();
-
-  for (const auto& tablet : tablets) {
-    const auto& tablet_id = tablet->id();
-    if (state_->pending_remove_replica_tasks_[table->id()].count(tablet_id) > 0) {
-      const auto& from_ts = state_->pending_remove_replica_tasks_[table->id()][tablet_id];
-      VLOG(3) << Format("Adding pending remove replica task for tablet $0 from TS $1", tablet_id,
-          from_ts);
-      RETURN_NOT_OK(state_->RemoveReplica(tablet_id, from_ts));
-    }
-    if (state_->pending_stepdown_leader_tasks_[table->id()].count(tablet_id) > 0) {
-      const auto& tablet_meta = state_->per_tablet_meta_[tablet_id];
-      // The copy here is intentional: MoveLeader will change tablet_meta.leader_uuid to to_ts.
-      const auto from_ts = tablet_meta.leader_uuid;
-      const auto& to_ts = state_->pending_stepdown_leader_tasks_[table->id()][tablet_id];
-      VLOG(3) << Format("Adding pending leader stepdown task for tablet $0 from TS $1 to TS $2",
-          tablet_id, from_ts, to_ts);
-      RETURN_NOT_OK(state_->MoveLeader(tablet->id(), from_ts, to_ts));
-    }
-    if (state_->pending_add_replica_tasks_[table->id()].count(tablet_id) > 0) {
-      const auto& to_ts = state_->pending_add_replica_tasks_[table->id()][tablet_id];
-      VLOG(3) << Format("Adding pending add replica task for tablet $0 to TS $1", tablet_id,
-          to_ts);
-      RETURN_NOT_OK(state_->AddReplica(tablet->id(), to_ts));
-    }
-  }
-
-  return Status::OK();
+  // The events of the tablets and of the tasks keep the load of the table. Only the checks are
+  // left.
+  RETURN_NOT_OK(state_->CheckTablets());
+  return state_->ApplyPendingTasks();
 }
 
 Result<bool> ClusterLoadBalancer::HandleAddIfMissingPlacement(
@@ -1082,20 +1867,21 @@ Result<bool> ClusterLoadBalancer::HandleAddIfMissingPlacement(
   }
   // Loop through TSs by load to find a TS that matches the placement needed and does not already
   // host this tablet.
-  for (const auto& ts_uuid : state_->sorted_load_) {
+  for (const auto& entry : state_->sorted_load_) {
+    const auto& ts_uuid = entry.ts_uuid;
     // We added a tablet to the set with missing replicas both if it is under-replicated, and we
     // added a placement to the tablet_meta under_replicated_placements if the num replicas in
     // that placement is fewer than min_num_replicas. If the under-replicated tablet has a
     // placement that is under-replicated and the ts is not in that placement, then that ts
     // isn't valid.
-    const auto& ts_meta = state_->per_ts_meta_[ts_uuid];
+    const auto& ts_desc = state_->TsDesc(ts_uuid);
     // Either we have specific placement blocks that are under-replicated, so confirm
     // that this TS matches or all the placement blocks have min_num_replicas
     // but overall num_replicas is fewer than expected.
     // In the latter case, we still need to conform to the placement rules.
     VLOG(3) << "Tablet " << tablet_id << " has " << missing_placements.size()
             << " missing placements, checking if we can add to tserver " << ts_uuid;
-    if (missing_placements.empty() || tablet_meta.CanAddTSToMissingPlacements(ts_meta.descriptor)) {
+    if (missing_placements.empty() || tablet_meta.CanAddTSToMissingPlacements(ts_desc)) {
       // If we don't have any missing placements but are under-replicated then we need to
       // validate placement information in order to avoid adding to a wrong placement block.
       //
@@ -1115,8 +1901,9 @@ Result<bool> ClusterLoadBalancer::HandleAddIfMissingPlacement(
                        ? "Tablet has fewer replicas than its replication factor, adding a replica "
                          "in placement ($0)"
                        : "Placement ($0) does not have enough replicas of this tablet",
-                   ts_meta.descriptor->GetCloudInfo().ShortDebugString())));
+                   ts_desc->GetCloudInfo().ShortDebugString())));
         state_->tablets_missing_replicas_.erase(tablet_id);
+        state_->MissingReplicasChanged();
         return true;
       }
     }
@@ -1138,7 +1925,8 @@ Result<bool> ClusterLoadBalancer::HandleAddIfOverMaxPlacement(
     // Loop through TSs by load to find a destination outside the offending placement(s). The
     // remove from the offending placement happens on the removal path once this add makes the
     // tablet over-replicated.
-    for (const auto& to_ts : state_->sorted_load_) {
+    for (const auto& to_entry : state_->sorted_load_) {
+      const auto& to_ts = to_entry.ts_uuid;
       const auto& to_placement = state_->GetValidPlacement(to_ts);
       if (!to_placement || tablet_meta.over_max_placements.contains(*to_placement)) {
         continue;
@@ -1220,10 +2008,10 @@ Status ClusterLoadBalancer::CheckRemoteBootstrapLimits() {
   DCHECK(!state_->allow_only_leader_balancing_);
 
   if (state_->options_->kAllowLimitStartingTablets) {
-    if (global_state_->total_starting_tablets_ >= state_->options_->kMaxTabletRemoteBootstraps) {
+    if (global_state_->TotalStartingTablets() >= state_->options_->kMaxTabletRemoteBootstraps) {
       return STATUS_FORMAT(TryAgain, "Cannot add replicas. Currently remote bootstrapping $0 "
           "tablets, when our max allowed is $1",
-          global_state_->total_starting_tablets_, state_->options_->kMaxTabletRemoteBootstraps);
+          global_state_->TotalStartingTablets(), state_->options_->kMaxTabletRemoteBootstraps);
     } else if (state_->total_starting_ >= state_->options_->kMaxTabletRemoteBootstrapsPerTable) {
       return STATUS_FORMAT(TryAgain, "Cannot add replicas. Currently remote bootstrapping $0 "
           "tablets for table $1, when our max allowed is $2 per table",
@@ -1257,7 +2045,7 @@ Result<bool> ClusterLoadBalancer::HandleAddReplicas(
   RETURN_NOT_OK(CanAddReplicas());
 
   VLOG(3) << "Number of global concurrent remote bootstrap sessions: "
-          <<  global_state_->total_starting_tablets_
+          <<  global_state_->TotalStartingTablets()
           << ", max allowed: " << state_->options_->kMaxTabletRemoteBootstraps
           << ". Number of concurrent remote bootstrap sessions for table " << state_->table_id_
           << ": " << state_->total_starting_
@@ -1289,10 +2077,9 @@ Result<bool> ClusterLoadBalancer::HandleAddReplicas(
 }
 
 std::string ClusterLoadBalancer::GetSortedLoad() const {
-  ssize_t last_pos = state_->sorted_load_.size() - 1;
   std::ostringstream out;
-  for (ssize_t left = 0; left <= last_pos; ++left) {
-    const TabletServerId& uuid = state_->sorted_load_[left];
+  for (const auto& entry : state_->sorted_load_) {
+    const TabletServerId& uuid = entry.ts_uuid;
     bool blacklisted = global_state_->blacklisted_servers_.contains(uuid);
     out << Format("$0$1: $2 (global=$3), ",
         uuid,
@@ -1306,7 +2093,8 @@ std::string ClusterLoadBalancer::GetSortedLoad() const {
 std::string ClusterLoadBalancer::GetSortedLeaderLoad() const {
   std::ostringstream out;
   for (const auto& leader_set : state_->sorted_leader_load_) {
-    for (const auto& ts_uuid : leader_set) {
+    for (const auto& entry : leader_set) {
+      const auto& ts_uuid = entry.ts_uuid;
       bool blacklisted = global_state_->leader_blacklisted_servers_.contains(ts_uuid);
       out << Format("$0$1: $2 (global=$3), ",
           ts_uuid,
@@ -1344,17 +2132,33 @@ Result<bool> ClusterLoadBalancer::GetLoadToMove(
   // We stop the whole algorithm if the left index reaches last_pos, or if we reset the right index
   // and are already breaking the invariance rule, as that means that any further differences in
   // the interval between left and right cannot have load > kMinLoadVarianceToBalance.
-  ssize_t last_pos = state_->sorted_load_.size() - 1;
+  // The entries stay where they are in memory when the move at the end changes the order.
+  std::vector<const TabletServerId*> sorted_ts_uuids;
+  sorted_ts_uuids.reserve(state_->sorted_load_.size());
+  for (const auto& entry : state_->sorted_load_) {
+    sorted_ts_uuids.push_back(&entry.ts_uuid);
+  }
+  ssize_t last_pos = sorted_ts_uuids.size() - 1;
+  // What decides, without a look at each tablet, that GetTabletToMove finds nothing for a pair.
+  // Kept per position, and only filled for a tablet server that gets to that point.
+  struct MoveInfo {
+    const std::optional<CloudInfoPB>* placement = nullptr;
+    // As the low load tablet server: it takes no tablet at all.
+    std::optional<bool> refuses_all_tablets;
+    // As the high load tablet server: it has a tablet that can go to another tablet server.
+    std::optional<bool> has_tablet_to_move;
+  };
+  std::vector<MoveInfo> move_info;
   // Loads are sorted ascending, so there is no tserver to move load from once left reaches
   // last_pos: the scan is exhausted.
   for (ssize_t left = 0; left < last_pos; ++left) {
     // Blacklisted tservers cannot receive load.
-    if (global_state_->blacklisted_servers_.contains(state_->sorted_load_[left])) {
+    if (global_state_->blacklisted_servers_.contains(*sorted_ts_uuids[left])) {
       continue;
     }
     for (auto right = last_pos; right > left; --right) {
-      const TabletServerId& low_load_uuid = state_->sorted_load_[left];
-      const TabletServerId& high_load_uuid = state_->sorted_load_[right];
+      const TabletServerId& low_load_uuid = *sorted_ts_uuids[left];
+      const TabletServerId& high_load_uuid = *sorted_ts_uuids[right];
       size_t load_variance = state_->GetLoad(high_load_uuid) - state_->GetLoad(low_load_uuid);
       bool is_global_balancing_move = false;
 
@@ -1401,6 +2205,37 @@ Result<bool> ClusterLoadBalancer::GetLoadToMove(
         continue;
       }
 
+      // GetTabletToMove gives no tablet for a pair when the low load tablet server takes no
+      // tablet, when the two are not in the same placement block, or when no tablet of the high
+      // load tablet server can move. Most pairs of a large cluster end here.
+      if (move_info.empty()) {
+        move_info.resize(sorted_ts_uuids.size());
+      }
+      auto& low_info = move_info[left];
+      if (!low_info.refuses_all_tablets) {
+        low_info.refuses_all_tablets = state_->RefusesAllTablets(low_load_uuid);
+      }
+      if (*low_info.refuses_all_tablets) {
+        // The same for each high load tablet server.
+        break;
+      }
+      auto& high_info = move_info[right];
+      if (!low_info.placement) {
+        low_info.placement = &state_->GetValidPlacement(low_load_uuid);
+      }
+      if (!high_info.placement) {
+        high_info.placement = &state_->GetValidPlacement(high_load_uuid);
+      }
+      if (!SamePlacementBlock(*low_info.placement, *high_info.placement)) {
+        continue;
+      }
+      if (!high_info.has_tablet_to_move) {
+        high_info.has_tablet_to_move = HasTabletToMoveFrom(high_load_uuid);
+      }
+      if (!*high_info.has_tablet_to_move) {
+        continue;
+      }
+
       // If we don't find a tablet_id to move between these two TSs, advance the state.
       auto tablet_to_move = VERIFY_RESULT(GetTabletToMove(high_load_uuid, low_load_uuid));
       if (tablet_to_move) {
@@ -1430,9 +2265,29 @@ Result<bool> ClusterLoadBalancer::GetLoadToMove(
   return false;
 }
 
+bool ClusterLoadBalancer::HasTabletToMoveFrom(const TabletServerId& from_ts) {
+  const auto& from_ts_meta = state_->TsMeta(from_ts);
+  const auto can_move = [this, &from_ts_meta](const TabletId& tablet_id) {
+    return !state_->tablets_over_replicated_.count(tablet_id) &&
+           !ContainsKey(from_ts_meta.disabled_by_ts_tablets, tablet_id) &&
+           !state_->per_tablet_meta_[tablet_id].is_split_parent &&
+           !state_->tablets_added_.count(tablet_id);
+  };
+  // Each tablet that GetTServerTabletsByDrive can give, with or without drive awareness.
+  if (std::ranges::any_of(from_ts_meta.running_tablets, can_move)) {
+    return true;
+  }
+  for (const auto& [path, tablets] : from_ts_meta.path_to_tablets) {
+    if (std::ranges::any_of(tablets, can_move)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 Result<std::optional<TabletId>> ClusterLoadBalancer::GetTabletToMove(
     const TabletServerId& from_ts, const TabletServerId& to_ts) {
-  const auto& from_ts_meta = state_->per_ts_meta_[from_ts];
+  const auto& from_ts_meta = state_->TsMeta(from_ts);
   // If drive aware, all_tablets is sorted by decreasing drive load.
   auto all_tablets_by_drive = GetTServerTabletsByDrive(global_state_->drive_aware_, from_ts_meta);
   decltype(all_tablets_by_drive) all_filtered_tablets_by_drive;
@@ -1493,21 +2348,15 @@ Result<std::optional<TabletId>> ClusterLoadBalancer::GetTabletToMove(
       // Replaces an unreachable branch: CanAddTabletToTabletServer accepted to_ts above, so
       // to_ts has a placement block.
       CHECK(to_ts_block.has_value());
-      bool same_placement = false;
-      if (from_ts_block.has_value()) {
-          same_placement = TSDescriptor::generate_placement_id(*from_ts_block) ==
-                                  TSDescriptor::generate_placement_id(*to_ts_block);
-      }
-
-      if (!same_placement) {
+      if (!SamePlacementBlock(from_ts_block, to_ts_block)) {
         continue;
       }
 
       TabletServerId leader_ts = state_->per_tablet_meta_[tablet_id].leader_uuid;
       auto ci_similarity = CatalogManagerUtil::CloudInfoSimilarity::NO_MATCH;
       if (!leader_ts.empty() && !FLAGS_load_balancer_ignore_cloud_info_similarity) {
-        const auto leader_ci = state_->per_ts_meta_[leader_ts].descriptor->GetCloudInfo();
-        const auto to_ts_ci = state_->per_ts_meta_[to_ts].descriptor->GetCloudInfo();
+        const auto leader_ci = state_->TsDesc(leader_ts)->GetCloudInfo();
+        const auto to_ts_ci = state_->TsDesc(to_ts)->GetCloudInfo();
         ci_similarity = CatalogManagerUtil::ComputeCloudInfoSimilarity(leader_ci, to_ts_ci);
       }
 
@@ -1543,9 +2392,14 @@ Result<std::optional<ClusterLoadBalancer::LeaderMoveDetails>>
 }
 
 Result<std::optional<ClusterLoadBalancer::LeaderMoveDetails>>
-    ClusterLoadBalancer::GetLeaderToMove(const std::vector<TabletServerId>& sorted_leader_load) {
-  if (sorted_leader_load.empty()) {
+    ClusterLoadBalancer::GetLeaderToMove(const SortedLeaderLoad& leader_set) {
+  if (leader_set.empty()) {
     return std::nullopt;
+  }
+  std::vector<const TabletServerId*> sorted_leader_load;
+  sorted_leader_load.reserve(leader_set.size());
+  for (const auto& entry : leader_set) {
+    sorted_leader_load.push_back(&entry.ts_uuid);
   }
 
   // Adjust the configured threshold if it is too low for the given configuration.
@@ -1555,7 +2409,7 @@ Result<std::optional<ClusterLoadBalancer::LeaderMoveDetails>>
   // Find out if there are leaders to be moved.
   for (auto right = sorted_leader_load.size(); right > 0;) {
     --right;
-    const TabletServerId& high_load_uuid = sorted_leader_load[right];
+    const TabletServerId& high_load_uuid = *sorted_leader_load[right];
     auto high_leader_blacklisted =
         (global_state_->leader_blacklisted_servers_.find(high_load_uuid) !=
          global_state_->leader_blacklisted_servers_.end());
@@ -1608,10 +2462,9 @@ Result<std::optional<ClusterLoadBalancer::LeaderMoveDetails>>
   // and are already breaking the invariance rule, as that means that any further differences in
   // the interval between left and right cannot have load > kMinLeaderLoadVarianceToBalance.
   VLOG(3) << "Determining a leader to move off from affinitized zone to another affinitized zone";
-  const auto current_time = MonoTime::Now();
   ssize_t last_pos = sorted_leader_load.size() - 1;
   for (ssize_t left = 0; left <= last_pos; ++left) {
-    const TabletServerId& low_load_uuid = sorted_leader_load[left];
+    const TabletServerId& low_load_uuid = *sorted_leader_load[left];
     auto low_leader_blacklisted = (global_state_->leader_blacklisted_servers_.find(low_load_uuid)
         != global_state_->leader_blacklisted_servers_.end());
     if (low_leader_blacklisted) {
@@ -1620,7 +2473,7 @@ Result<std::optional<ClusterLoadBalancer::LeaderMoveDetails>>
     }
 
     for (auto right = last_pos; right >= 0; --right) {
-      const TabletServerId& high_load_uuid = sorted_leader_load[right];
+      const TabletServerId& high_load_uuid = *sorted_leader_load[right];
       auto high_leader_blacklisted =
           global_state_->leader_blacklisted_servers_.contains(high_load_uuid);
       ssize_t high_load = state_->GetLeaderLoad(high_load_uuid);
@@ -1675,9 +2528,9 @@ Result<std::optional<ClusterLoadBalancer::LeaderMoveDetails>>
 
       // Find the leaders on the higher loaded TS that have running peers on the lower loaded TS.
       // If there are, we have a candidate we want, so fill in the output params and return.
-      const std::set<TabletId>& leaders = state_->per_ts_meta_[high_load_uuid].leaders;
+      const std::set<TabletId>& leaders = state_->TsMeta(high_load_uuid).leaders;
       for (const auto& [tablet_id, path] : GetLeadersOnTSToMove(
-               global_state_->drive_aware_, leaders, state_->per_ts_meta_[low_load_uuid])) {
+               global_state_->drive_aware_, leaders, state_->TsMeta(low_load_uuid))) {
 
         auto move_details = LeaderMoveDetails {
           .tablet_id = tablet_id,
@@ -1697,7 +2550,8 @@ Result<std::optional<ClusterLoadBalancer::LeaderMoveDetails>>
         const auto& stepdown_failures = tablet_meta.leader_stepdown_failures;
         const auto stepdown_failure_iter = stepdown_failures.find(low_load_uuid);
         if (stepdown_failure_iter != stepdown_failures.end()) {
-          const auto time_since_failure = current_time - stepdown_failure_iter->second;
+          const auto time_since_failure =
+              global_state_->current_time_ - stepdown_failure_iter->second;
           if (time_since_failure.ToMilliseconds() < FLAGS_min_leader_stepdown_retry_interval_ms) {
             LOG(INFO) << "Cannot move tablet " << tablet_id << " leader from TS "
                       << move_details.from_ts << " to TS " << move_details.to_ts << " yet: "
@@ -1748,7 +2602,7 @@ Result<bool> ClusterLoadBalancer::HandleRemoveReplicas(
     std::copy_if(
         tablet_servers.begin(), tablet_servers.end(), std::back_inserter(sorted_ts),
         [&](const TabletServerId& ts_uuid) {
-          return !state_->per_ts_meta_[ts_uuid].starting_tablets.count(tablet_id);
+          return !state_->TsMeta(ts_uuid).starting_tablets.count(tablet_id);
         });
     if (sorted_ts.empty()) {
       return STATUS_FORMAT(IllegalState, "No tservers to remove from over-replicated "
@@ -1820,9 +2674,8 @@ Result<std::optional<ClusterLoadBalancer::LeaderMoveDetails>>
   for (auto lower_priority = state_->sorted_leader_load_.size(); lower_priority > 1;) {
     lower_priority--;
     auto& leader_set = state_->sorted_leader_load_[lower_priority];
-    for (size_t idx = leader_set.size(); idx > 0;) {
-      idx--;
-      const TabletServerId& from_uuid = leader_set[idx];
+    for (auto from_it = leader_set.rbegin(); from_it != leader_set.rend(); ++from_it) {
+      const TabletServerId& from_uuid = from_it->ts_uuid;
       if (state_->GetLeaderLoad(from_uuid) == 0) {
         bool is_blacklisted = global_state_->leader_blacklisted_servers_.find(from_uuid) !=
                               global_state_->leader_blacklisted_servers_.end();
@@ -1836,12 +2689,13 @@ Result<std::optional<ClusterLoadBalancer::LeaderMoveDetails>>
         }
       }
 
-      const std::set<TabletId>& leaders = state_->per_ts_meta_[from_uuid].leaders;
+      const std::set<TabletId>& leaders = state_->TsMeta(from_uuid).leaders;
       for (size_t higher_priority = 0; higher_priority < lower_priority; higher_priority++) {
         // higher_priority is always guaranteed not to contain blacklisted servers.
-        for (const auto& to_uuid : state_->sorted_leader_load_[higher_priority]) {
+        for (const auto& to_entry : state_->sorted_leader_load_[higher_priority]) {
+          const auto& to_uuid = to_entry.ts_uuid;
           auto peers = GetLeadersOnTSToMove(
-              global_state_->drive_aware_, leaders, state_->per_ts_meta_[to_uuid]);
+              global_state_->drive_aware_, leaders, state_->TsMeta(to_uuid));
 
           if (!peers.empty()) {
             auto peer = peers.begin();
@@ -1868,13 +2722,9 @@ Result<std::optional<ClusterLoadBalancer::LeaderMoveDetails>>
 
 Result<bool> ClusterLoadBalancer::HandleLeaderMoves(
     TabletId* out_tablet_id, TabletServerId* out_from_ts, TabletServerId* out_to_ts) {
-  // If the user sets 'transaction_tables_use_preferred_zones' gflag to 0 and the tablet
-  // being balanced is a transaction tablet, then logical flow will be changed to ignore
-  // preferred zones and instead proceed to normal leader balancing.
-  std::optional<LeaderMoveDetails> move_details;
-  if (state_->use_preferred_zones_) {
-    move_details = VERIFY_RESULT(GetLeaderToMoveAcrossAffinitizedPriorities());
-  }
+  // A transaction status table without FLAGS_transaction_tables_use_preferred_zones has no
+  // affinitized zones, so it has one priority and gets only the normal leader balancing.
+  auto move_details = VERIFY_RESULT(GetLeaderToMoveAcrossAffinitizedPriorities());
   if (!move_details) {
     move_details = VERIFY_RESULT(GetLeaderToMoveWithinAffinitizedPriorities());
   }
@@ -2017,70 +2867,13 @@ void ClusterLoadBalancer::GetAllAffinitizedZones(
     const ReplicationInfoPB& replication_info,
     std::vector<AffinitizedZonesSet>* affinitized_zones) const {
   CatalogManagerUtil::GetAllAffinitizedZones(replication_info, affinitized_zones);
-  if (VLOG_IS_ON(2)) {
-    std::stringstream out;
-    out << "affinitized_zones for table " << state_->table_id_ << ": [";
-    for (size_t i = 0; i < affinitized_zones->size(); ++i) {
-      out << "priority " << i << ": [";
-      for (const auto& zone : (*affinitized_zones)[i]) {
-        out << zone.ShortDebugString() << ", ";
-      }
-      out << "], ";
-    }
-    out << "]";
-    VLOG(2) << out.str();
-  }
 }
 
-void ClusterLoadBalancer::AddTSIfBlacklisted(
-    const std::shared_ptr<TSDescriptor>& ts_desc, const BlacklistPB& blacklist,
-    const bool leader_blacklist) {
-  for (const auto& blacklist_hp : blacklist.hosts()) {
-    if (ts_desc->IsRunningOn(blacklist_hp)) {
-      if (leader_blacklist) {
-        VLOG(1) << "Adding leader blacklisted TS " << ts_desc->permanent_uuid()
-                << " to leader blacklist";
-        global_state_->leader_blacklisted_servers_.insert(ts_desc->permanent_uuid());
-      } else {
-        VLOG(1) << "Adding blacklisted TS " << ts_desc->permanent_uuid() << " to server blacklist";
-        global_state_->blacklisted_servers_.insert(ts_desc->permanent_uuid());
-      }
-      return;
-    }
-  }
-  if (!leader_blacklist && ts_desc->has_faulty_drive()) {
-    VLOG(1) << "Adding TS " << ts_desc->permanent_uuid()
-            << " to server blacklist because of faulty drive";
-    global_state_->blacklisted_servers_.insert(ts_desc->permanent_uuid());
-  }
-}
-
-void ClusterLoadBalancer::SetBlacklistAndPendingDeleteTS() {
-  // Set the blacklist and leader blacklist so
-  // we can also mark the tablet servers as we add them up.
-  auto l = catalog_manager_->ClusterConfig()->LockForRead();
-  for (const auto& ts_desc : global_state_->ts_descs_) {
-    VLOG(1) << "Processing TS for blacklist: " << ts_desc->ToString();
-    AddTSIfBlacklisted(ts_desc, l->pb.server_blacklist(), false /* leader_blacklist */);
-    AddTSIfBlacklisted(ts_desc, l->pb.leader_blacklist(), true /* leader_blacklist */);
-    global_state_->pending_deletes_[ts_desc->permanent_uuid()] = ts_desc->TabletsPendingDeletion();
-  }
-}
-
-void ClusterLoadBalancer::InitializeTSDescriptors() {
-  // Loop over tablet servers to set empty defaults, so we can also have info on those
-  // servers that have yet to receive load (have heartbeated to the master, but have not been
-  // assigned any tablets yet).
-  for (const auto& ts_desc : global_state_->ts_descs_) {
-    state_->UpdateTabletServer(ts_desc);
-  }
+void ClusterLoadBalancer::PrepareGlobalStateForPass(bool initialize_ts_descs) {
+  global_state_->ResetForPass();
 }
 
 // CatalogManager indirection methods that are set as virtual to be bypassed in testing.
-void ClusterLoadBalancer::GetAllDescriptors(TSDescriptorVector* ts_descs) const {
-  catalog_manager_->master_->ts_manager()->GetAllDescriptors(ts_descs);
-}
-
 std::optional<std::reference_wrapper<const TabletInfoPtr>> ClusterLoadBalancer::GetTabletInfo(
     const TabletId& id) const {
   auto it = per_run_state_->tablet_map_.find(id);
@@ -2125,8 +2918,20 @@ Status ClusterLoadBalancer::CountPendingTasks(const TableInfoPtr& table,
   *pending_add_replica_tasks += state_->pending_add_replica_tasks_[table_uuid].size();
   *pending_remove_replica_tasks += state_->pending_remove_replica_tasks_[table_uuid].size();
   *pending_stepdown_leader_tasks += state_->pending_stepdown_leader_tasks_[table_uuid].size();
+  // The queue's processing thread already counted these replicas.
+  Status add_status;
+  state_->SetNotInitialized();
   for (const auto& [tablet_id, ts_uuid] : state_->pending_add_replica_tasks_[table_uuid]) {
-    RETURN_NOT_OK(state_->AddStartingTablet(tablet_id, ts_uuid));
+    add_status = state_->AddStartingTablet(tablet_id, ts_uuid);
+    if (!add_status.ok()) {
+      break;
+    }
+  }
+  state_->SetInitialized();
+  RETURN_NOT_OK(add_status);
+  // The queue's processing thread keeps the tier migrations in flight.
+  if (global_state_->keeps_table_sets_) {
+    return Status::OK();
   }
   // A pending AlterTabletTier is a migration in flight that no replica reports yet, and so is one
   // whose task already completed but whose replica has not reported since.
@@ -2150,35 +2955,12 @@ void ClusterLoadBalancer::GetPendingTasks(const TableInfoPtr& table,
                                           TabletToTabletServerMap* remove_replica_tasks,
                                           TabletToTabletServerMap* stepdown_leader_tasks,
                                           TabletToTabletServersMap* tier_migration_tasks) {
-  for (auto& task : table->GetTasks()) {
-    if (!task->started_by_lb()) {
-      continue;
-    }
-    // The only tasks started by the cluster balancer are kAddServer, kRemoveServer, kTryStepDown
-    // and kAlterTabletTier, so we can safely cast to RetryingRpcTask.
-    TrackTask(std::static_pointer_cast<RetryingRpcTask>(task));
-
-    if (task->type() == server::MonitoredTaskType::kAlterTabletTier) {
-      auto* tier_task = static_cast<AsyncAlterTabletTier*>(task.get());
-      (*tier_migration_tasks)[tier_task->tablet_id()].insert(tier_task->ts_uuid());
-      continue;
-    }
-
-    TabletToTabletServerMap* output_map = nullptr;
-    if (task->type() == server::MonitoredTaskType::kAddServer) {
-      output_map = add_replica_tasks;
-    } else if (task->type() == server::MonitoredTaskType::kRemoveServer) {
-      output_map = remove_replica_tasks;
-    } else {
-      // Replaces an unreachable branch: the balancer starts only these four task types.
-      CHECK(task->type() == server::MonitoredTaskType::kTryStepDown);
-      // Store new_leader_uuid instead of change_config_ts_uuid.
-      auto raft_task = static_cast<AsyncTryStepDown*>(task.get());
-      (*stepdown_leader_tasks)[raft_task->tablet_id()] = raft_task->new_leader_uuid();
-      continue;
-    }
-    auto raft_task = static_cast<CommonInfoForRaftTask*>(task.get());
-    (*output_map)[raft_task->tablet_id()] = raft_task->change_config_ts_uuid();
+  auto tasks_it = global_state_->pending_tasks_.find(table->id());
+  if (tasks_it == global_state_->pending_tasks_.end()) {
+    return;
+  }
+  for (const auto& pending_task : tasks_it->second) {
+    TrackTask(pending_task.task);
   }
 }
 
@@ -2188,16 +2970,23 @@ Status ClusterLoadBalancer::SendAddReplica(
   SCHECK_EQ(
       state_->pending_add_replica_tasks_[tablet->table()->id()].count(tablet->tablet_id()), 0U,
       IllegalState, "Sending duplicate add replica task.");
-  TrackTask(VERIFY_RESULT(catalog_manager_->ScheduleAddServerTask(
-      tablet, GetDefaultMemberType(), l->pb.committed_consensus_state(), ts_uuid, epoch_, reason)));
+  auto task = VERIFY_RESULT(catalog_manager_->ScheduleAddServerTask(
+      tablet, GetDefaultMemberType(), l->pb.committed_consensus_state(), ts_uuid, epoch_, reason));
+  TrackTask(task);
+  AddPendingTask(
+      ClusterBalancerTaskType::kAddReplica, tablet->table()->id(), tablet->id(), ts_uuid, task);
   return Status::OK();
 }
 
 Status ClusterLoadBalancer::SendAlterTabletTier(
     const TabletInfoPtr& tablet, const TabletServerId& ts_uuid, const std::string& target_tier,
     const std::string& reason) {
-  TrackTask(VERIFY_RESULT(catalog_manager_->ScheduleAlterTabletTierTask(
-      tablet, ts_uuid, target_tier, epoch_, reason)));
+  auto task = VERIFY_RESULT(catalog_manager_->ScheduleAlterTabletTierTask(
+      tablet, ts_uuid, target_tier, epoch_, reason));
+  TrackTask(task);
+  AddPendingTask(
+      ClusterBalancerTaskType::kAlterTabletTier, tablet->table()->id(), tablet->id(), ts_uuid,
+      task);
   return Status::OK();
 }
 
@@ -2213,9 +3002,8 @@ Result<bool> ClusterLoadBalancer::TEST_IsTServerDead(const TabletServerId& ts_uu
 }
 
 Result<bool> ClusterLoadBalancer::TEST_IsTServerQuiet(const TabletServerId& ts_uuid) const {
-  auto ts_desc = VERIFY_RESULT(catalog_manager_->master_->ts_manager()->LookupTSByUUID(ts_uuid));
-  return ts_desc->TimeSinceHeartbeat().ToMilliseconds() >=
-         FLAGS_leader_balance_unresponsive_timeout_ms;
+  std::lock_guard shared_state_lock(shared_state_mutex_);
+  return global_state_->quiet_tservers_.contains(ts_uuid);
 }
 
 Result<bool> ClusterLoadBalancer::HandleTierMigrations(
@@ -2229,7 +3017,7 @@ Result<bool> ClusterLoadBalancer::HandleTierMigrations(
   // are awaiting-report entries to keep alive: PruneTierMigrationsAwaitingReport drops the ones
   // no run visits.
   const bool cap_full =
-      global_state_->total_tier_migrations_in_flight_ >= options.kMaxConcurrentTierMigrations;
+      global_state_->TotalTierMigrationsInFlight() >= options.kMaxConcurrentTierMigrations;
   if (cap_full && tier_migrations_awaiting_report_.empty()) {
     return false;
   }
@@ -2273,25 +3061,30 @@ Result<bool> ClusterLoadBalancer::HandleTierMigrations(
              replica.tier_migration_state == tserver::TierMigrationStatusPB::FAILED);
         if (reported || now - awaiting.sent_at > awaiting_report_expiry) {
           tier_migrations_awaiting_report_.erase(awaiting_it);
+          if (global_state_->keeps_table_sets_) {
+            global_state_->SetTierMigrationSource(
+                tablet_id, ts_uuid, GlobalLoadState::kTierAwaitingReport, false /* on */);
+          }
         } else {
+          if (global_state_->keeps_table_sets_) {
+            global_state_->SetTierMigrationSource(
+                tablet_id, ts_uuid, GlobalLoadState::kTierAwaitingReport, true /* on */);
+          }
           continue;
         }
       }
       if (replica.state != tablet::RaftGroupStatePB::RUNNING) {
         continue;
       }
-      const auto ts_meta_it = state_->per_ts_meta_.find(ts_uuid);
-      if (ts_meta_it == state_->per_ts_meta_.end()) {
+      const auto& ts_desc = state_->TsDesc(ts_uuid);
+      if (!ts_desc) {
         continue;
       }
-      const auto& ts_desc = ts_meta_it->second.descriptor;
-      // Replaces an unreachable branch: each entry of per_ts_meta_ has a descriptor.
-      CHECK(ts_desc) << "TS " << ts_uuid;
 
       if (cap_full) {
         continue;
       }
-      if ((state_->check_ts_liveness_ && !ts_desc->IsLiveAndHasReported()) ||
+      if ((global_state_->check_ts_liveness_ && !ts_desc->IsLiveAndHasReported()) ||
           global_state_->blacklisted_servers_.count(ts_uuid)) {
         continue;
       }
@@ -2347,7 +3140,12 @@ Result<bool> ClusterLoadBalancer::HandleTierMigrations(
           desired_tier);
 
       RETURN_NOT_OK(SendAlterTabletTier(tablet, ts_uuid, desired_tier, reason));
-      global_state_->AddTierMigrationInFlight(tablet_id, ts_uuid);
+      if (global_state_->keeps_table_sets_) {
+        global_state_->SetTierMigrationSource(
+            tablet_id, ts_uuid, GlobalLoadState::kTierAwaitingReport, true /* on */);
+      } else {
+        global_state_->AddTierMigrationInFlight(tablet_id, ts_uuid);
+      }
       state_->pending_tier_migration_tasks_[tablet_id].insert(ts_uuid);
       tier_migrations_awaiting_report_[key] = TierMigrationAwaitingReport{
           .target_tier = desired_tier,
@@ -2366,7 +3164,16 @@ Result<bool> ClusterLoadBalancer::HandleTierMigrations(
 
 void ClusterLoadBalancer::PruneTierMigrationsAwaitingReport() {
   std::erase_if(tier_migrations_awaiting_report_, [this](const auto& entry) {
-    return entry.second.seen_in_run != tier_migration_run_;
+    if (entry.second.seen_in_run == tier_migration_run_) {
+      return false;
+    }
+    if (global_state_->keeps_table_sets_) {
+      const auto slash = entry.first.find('/');
+      global_state_->SetTierMigrationSource(
+          entry.first.substr(0, slash), entry.first.substr(slash + 1),
+          GlobalLoadState::kTierAwaitingReport, false /* on */);
+    }
+    return true;
   });
 }
 
@@ -2376,8 +3183,11 @@ Status ClusterLoadBalancer::SendRemoveReplica(
   SCHECK_EQ(
       state_->pending_remove_replica_tasks_[tablet->table()->id()].count(tablet->tablet_id()), 0U,
       IllegalState, "Sending duplicate remove replica task.");
-  TrackTask(VERIFY_RESULT(catalog_manager_->ScheduleRemoveServerTask(
-      tablet, l->pb.committed_consensus_state(), ts_uuid, epoch_, reason)));
+  auto task = VERIFY_RESULT(catalog_manager_->ScheduleRemoveServerTask(
+      tablet, l->pb.committed_consensus_state(), ts_uuid, epoch_, reason));
+  TrackTask(task);
+  AddPendingTask(
+      ClusterBalancerTaskType::kRemoveReplica, tablet->table()->id(), tablet->id(), ts_uuid, task);
   return Status::OK();
 }
 
@@ -2395,9 +3205,13 @@ Status ClusterLoadBalancer::SendMoveLeader(
   SCHECK_EQ(
       state_->pending_stepdown_leader_tasks_[tablet->table()->id()].count(tablet->tablet_id()),
       0U, IllegalState, "Sending duplicate leader stepdown task.");
-  TrackTask(VERIFY_RESULT(catalog_manager_->ScheduleTryStepDownTask(
+  auto task = VERIFY_RESULT(catalog_manager_->ScheduleTryStepDownTask(
       tablet, l->pb.committed_consensus_state(), ts_uuid, also_remove_replica, epoch_,
-      reason, new_leader_ts_uuid)));
+      reason, new_leader_ts_uuid));
+  TrackTask(task);
+  AddPendingTask(
+      ClusterBalancerTaskType::kStepDownLeader, tablet->table()->id(), tablet->id(),
+      new_leader_ts_uuid, task);
   return Status::OK();
 }
 
@@ -2420,16 +3234,6 @@ Result<bool> ClusterLoadBalancer::IsConfigMemberInTransitionMode(const TabletId&
   return CountVotersInTransition(config) != 0;
 }
 
-const PlacementInfoPB& ClusterLoadBalancer::GetReadOnlyPlacementFromUuid(
-    const ReplicationInfoPB& replication_info) const {
-  // The caller checked that the table has a read replica placement.
-  const auto* placement = CatalogManagerUtil::FindReadReplicaPlacement(
-      replication_info, state_->options_->placement_uuid);
-  CHECK(placement != nullptr) << "No read replica placement in "
-                              << replication_info.ShortDebugString();
-  return *placement;
-}
-
 const PlacementInfoPB& ClusterLoadBalancer::GetLiveClusterPlacementInfo() const {
   auto l = catalog_manager_->ClusterConfig()->LockForRead();
   return l->pb.replication_info().live_replicas();
@@ -2437,7 +3241,12 @@ const PlacementInfoPB& ClusterLoadBalancer::GetLiveClusterPlacementInfo() const 
 
 std::vector<scoped_refptr<TableInfo>> ClusterLoadBalancer::GetAllTablesClusterBalancerSkipped() {
   SharedLock<decltype(mutex_)> l(mutex_);
-  return skipped_tables_;
+  std::vector<scoped_refptr<TableInfo>> tables;
+  tables.reserve(skipped_tables_.size());
+  for (const auto& [_, table] : skipped_tables_) {
+    tables.push_back(table);
+  }
+  return tables;
 }
 
 }  // namespace master
