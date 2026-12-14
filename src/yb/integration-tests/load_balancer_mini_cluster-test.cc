@@ -23,8 +23,12 @@
 #include "yb/integration-tests/mini_cluster.h"
 #include "yb/integration-tests/yb_table_test_base.h"
 
+#include "yb/master/async_rpc_tasks.h"
+#include "yb/master/catalog_entity_info.h"
+#include "yb/master/catalog_manager_if.h"
 #include "yb/master/cluster_balance.h"
 #include "yb/master/master.h"
+#include "yb/master/mini_master.h"
 #include "yb/master/ts_manager.h"
 
 #include "yb/rocksdb/util/multi_drive_test_env.h"
@@ -633,6 +637,57 @@ TEST_F_EX(LoadBalancerMiniClusterTest, CheckLoadBalanceWithoutDriveData,
       ASSERT_EQ(replica.second.drive_info.wal_files_size, 0);
     }
   }
+}
+
+// A failed leader step down is recorded for the tserver that was to become the leader. The
+// balancer looks failures up by that tserver, to wait min_leader_stepdown_retry_interval_ms
+// before it sends the same move again.
+TEST_F(LoadBalancerMiniClusterTest, FailedLeaderStepDownIsRecordedForIntendedLeader) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+
+  // A tserver with no replica of the tablet cannot become its leader, so the step down fails.
+  const auto new_ts_index = mini_cluster()->num_tablet_servers();
+  ASSERT_OK(mini_cluster()->AddTabletServer());
+  ASSERT_OK(mini_cluster()->WaitForTabletServerCount(new_ts_index + 1));
+  const auto intended_leader =
+      mini_cluster()->mini_tablet_server(new_ts_index)->server()->permanent_uuid();
+
+  auto* mini_master = ASSERT_RESULT(mini_cluster()->GetLeaderMiniMaster());
+  auto& catalog_manager = mini_master->catalog_manager();
+  auto table = catalog_manager.GetTableInfoFromNamespaceNameAndTableName(
+      table_name().namespace_type(), table_name().namespace_name(), table_name().table_name());
+  ASSERT_NE(table, nullptr);
+  const auto tablet = ASSERT_RESULT(table->GetTablets()).front();
+  ASSERT_FALSE(tablet->GetReplicaLocations()->contains(intended_leader));
+
+  std::string leader;
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    auto leader_ts = tablet->GetLeader();
+    if (!leader_ts.ok()) {
+      return false;
+    }
+    leader = (*leader_ts)->permanent_uuid();
+    return true;
+  }, kDefaultTimeout, "the master knows the tablet's leader"));
+
+  auto task = std::make_shared<master::AsyncTryStepDown>(
+      mini_master->master(), catalog_manager.AsyncTaskPool(), tablet,
+      tablet->LockForRead()->pb.committed_consensus_state(), leader,
+      false /* also_remove_replica */, catalog_manager.GetLeaderEpochInternal(),
+      "Test a failed leader step down", intended_leader);
+  table->AddTask(task);
+  ASSERT_OK(task->Run());
+  ASSERT_OK(WaitFor([&] {
+    return server::MonitoredTask::IsStateTerminal(task->state());
+  }, kDefaultTimeout, "the step down task finishes"));
+  ASSERT_EQ(task->state(), server::MonitoredTaskState::kComplete);
+
+  master::LeaderStepDownFailureTimes failures;
+  tablet->GetLeaderStepDownFailureTimes(MonoTime::kMin, &failures);
+  ASSERT_EQ(failures.size(), 1) << AsString(failures);
+  ASSERT_TRUE(failures.contains(intended_leader))
+      << "The failure is recorded for " << failures.begin()->first << ", the leader is " << leader
+      << " and the intended leader is " << intended_leader;
 }
 
 TEST_F(LoadBalancerMiniClusterTest, CheckLoadBalanceDriveAware) {

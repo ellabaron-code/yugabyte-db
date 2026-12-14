@@ -1118,8 +1118,8 @@ void AsyncTryStepDown::HandleResponse(int attempt) {
       attempt, permanent_uuid(), change_config_ts_uuid_, stepdown_resp_.error(),
       stepdown_failed, also_remove_replica_, tablet_->tablet_id());
 
-  if (stepdown_failed) {
-    tablet_->RegisterLeaderStepDownFailure(change_config_ts_uuid_,
+  if (stepdown_failed && !new_leader_uuid_.empty()) {
+    tablet_->RegisterLeaderStepDownFailure(new_leader_uuid_,
         MonoDelta::FromMilliseconds(stepdown_resp_.has_time_since_election_failure_ms() ?
                                     stepdown_resp_.time_since_election_failure_ms() : 0));
   }
