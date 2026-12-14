@@ -1,0 +1,114 @@
+# Grants on an empty database: DDL cost as pg_yb_invalidation_messages grows. The volume of a
+# large dump: 3600 tables, then 54000 grants to the 15 roles that get a grant on nearly every
+# table. Run with a topology file:
+#   build/latest/bin/master-load-bench --flagfile=src/yb/tools/master_load_bench/bench.flags \
+#     --topology=/tmp/mlb-prep/topology.txt --num_tservers=200 \
+#     --scenario=src/yb/tools/master_load_bench/grants.scenario --csv_path=/tmp/mlb-grants.csv \
+#     --run_seconds=60
+# The grants run in four quarters of 900 tables; each quarter's "took" line in the log is its
+# duration, so growth from one quarter to the next is the scan cost.
+mark roles
+sql: <<
+  CREATE ROLE role_1;
+  CREATE ROLE role_2;
+  CREATE ROLE role_3;
+  CREATE ROLE role_4;
+  CREATE ROLE role_5;
+  CREATE ROLE role_6;
+  CREATE ROLE role_7;
+  CREATE ROLE role_8;
+  CREATE ROLE role_9;
+  CREATE ROLE role_10;
+  CREATE ROLE role_11;
+  CREATE ROLE role_12;
+  CREATE ROLE role_13;
+  CREATE ROLE role_14;
+  CREATE ROLE role_15;
+>>
+sql: CREATE DATABASE grants_bench WITH TEMPLATE = template0 ENCODING = 'UTF8' LOCALE_PROVIDER = libc LC_COLLATE = 'C' LC_CTYPE = 'en_US.UTF-8' colocation = false
+database grants_bench
+
+mark tables
+sql count=900: CREATE TABLE q1_t_@seq() (k int PRIMARY KEY) SPLIT INTO 1 TABLETS
+sql count=900: CREATE TABLE q2_t_@seq() (k int PRIMARY KEY) SPLIT INTO 1 TABLETS
+sql count=900: CREATE TABLE q3_t_@seq() (k int PRIMARY KEY) SPLIT INTO 1 TABLETS
+sql count=900: CREATE TABLE q4_t_@seq() (k int PRIMARY KEY) SPLIT INTO 1 TABLETS
+
+# One ysqlsh session per table, as a dump orders its grants.
+
+mark grants_1
+sql count=900: <<
+  GRANT SELECT ON TABLE q1_t_@seq() TO role_1;
+  GRANT SELECT ON TABLE q1_t_@seq() TO role_2;
+  GRANT SELECT ON TABLE q1_t_@seq() TO role_3;
+  GRANT SELECT ON TABLE q1_t_@seq() TO role_4;
+  GRANT SELECT ON TABLE q1_t_@seq() TO role_5;
+  GRANT SELECT ON TABLE q1_t_@seq() TO role_6;
+  GRANT SELECT ON TABLE q1_t_@seq() TO role_7;
+  GRANT SELECT ON TABLE q1_t_@seq() TO role_8;
+  GRANT SELECT ON TABLE q1_t_@seq() TO role_9;
+  GRANT SELECT ON TABLE q1_t_@seq() TO role_10;
+  GRANT SELECT ON TABLE q1_t_@seq() TO role_11;
+  GRANT SELECT ON TABLE q1_t_@seq() TO role_12;
+  GRANT SELECT ON TABLE q1_t_@seq() TO role_13;
+  GRANT SELECT ON TABLE q1_t_@seq() TO role_14;
+  GRANT SELECT ON TABLE q1_t_@seq() TO role_15;
+>>
+
+mark grants_2
+sql count=900: <<
+  GRANT SELECT ON TABLE q2_t_@seq() TO role_1;
+  GRANT SELECT ON TABLE q2_t_@seq() TO role_2;
+  GRANT SELECT ON TABLE q2_t_@seq() TO role_3;
+  GRANT SELECT ON TABLE q2_t_@seq() TO role_4;
+  GRANT SELECT ON TABLE q2_t_@seq() TO role_5;
+  GRANT SELECT ON TABLE q2_t_@seq() TO role_6;
+  GRANT SELECT ON TABLE q2_t_@seq() TO role_7;
+  GRANT SELECT ON TABLE q2_t_@seq() TO role_8;
+  GRANT SELECT ON TABLE q2_t_@seq() TO role_9;
+  GRANT SELECT ON TABLE q2_t_@seq() TO role_10;
+  GRANT SELECT ON TABLE q2_t_@seq() TO role_11;
+  GRANT SELECT ON TABLE q2_t_@seq() TO role_12;
+  GRANT SELECT ON TABLE q2_t_@seq() TO role_13;
+  GRANT SELECT ON TABLE q2_t_@seq() TO role_14;
+  GRANT SELECT ON TABLE q2_t_@seq() TO role_15;
+>>
+
+mark grants_3
+sql count=900: <<
+  GRANT SELECT ON TABLE q3_t_@seq() TO role_1;
+  GRANT SELECT ON TABLE q3_t_@seq() TO role_2;
+  GRANT SELECT ON TABLE q3_t_@seq() TO role_3;
+  GRANT SELECT ON TABLE q3_t_@seq() TO role_4;
+  GRANT SELECT ON TABLE q3_t_@seq() TO role_5;
+  GRANT SELECT ON TABLE q3_t_@seq() TO role_6;
+  GRANT SELECT ON TABLE q3_t_@seq() TO role_7;
+  GRANT SELECT ON TABLE q3_t_@seq() TO role_8;
+  GRANT SELECT ON TABLE q3_t_@seq() TO role_9;
+  GRANT SELECT ON TABLE q3_t_@seq() TO role_10;
+  GRANT SELECT ON TABLE q3_t_@seq() TO role_11;
+  GRANT SELECT ON TABLE q3_t_@seq() TO role_12;
+  GRANT SELECT ON TABLE q3_t_@seq() TO role_13;
+  GRANT SELECT ON TABLE q3_t_@seq() TO role_14;
+  GRANT SELECT ON TABLE q3_t_@seq() TO role_15;
+>>
+
+mark grants_4
+sql count=900: <<
+  GRANT SELECT ON TABLE q4_t_@seq() TO role_1;
+  GRANT SELECT ON TABLE q4_t_@seq() TO role_2;
+  GRANT SELECT ON TABLE q4_t_@seq() TO role_3;
+  GRANT SELECT ON TABLE q4_t_@seq() TO role_4;
+  GRANT SELECT ON TABLE q4_t_@seq() TO role_5;
+  GRANT SELECT ON TABLE q4_t_@seq() TO role_6;
+  GRANT SELECT ON TABLE q4_t_@seq() TO role_7;
+  GRANT SELECT ON TABLE q4_t_@seq() TO role_8;
+  GRANT SELECT ON TABLE q4_t_@seq() TO role_9;
+  GRANT SELECT ON TABLE q4_t_@seq() TO role_10;
+  GRANT SELECT ON TABLE q4_t_@seq() TO role_11;
+  GRANT SELECT ON TABLE q4_t_@seq() TO role_12;
+  GRANT SELECT ON TABLE q4_t_@seq() TO role_13;
+  GRANT SELECT ON TABLE q4_t_@seq() TO role_14;
+  GRANT SELECT ON TABLE q4_t_@seq() TO role_15;
+>>
+mark end
