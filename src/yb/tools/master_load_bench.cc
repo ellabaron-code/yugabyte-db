@@ -92,6 +92,7 @@
 #include "yb/rpc/yb_rpc.h"
 
 #include "yb/server/clock.h"
+#include "yb/server/server_base.proxy.h"
 #include "yb/server/server_base.service.h"
 
 #include "yb/tserver/remote_bootstrap.proxy.h"
@@ -126,9 +127,10 @@ DEFINE_NON_RUNTIME_string(input_dir, "",
     "extracted_YSQLDump_tablespaces, extracted_YSQLDump and any *.rules. Fills --topology, "
     "--sql_file and --tsearch_rules; each of those given explicitly wins.");
 DEFINE_NON_RUNTIME_string(topology, "",
-    "Zone file (required): one 'cloud region zone percent' per line, '#' comments; percentages "
-    "add up to 100 (or 1). Hollow tservers register with these placements so a dump's "
-    "tablespaces resolve as-is. master_load_bench/prepare.py generates it from the dump.");
+    "Zone file (required): one 'cloud region zone percent [placement_uuid]' per line, '#' "
+    "comments; percentages add up to 100 (or 1). Hollow tservers register with these placements "
+    "so a dump's tablespaces resolve as-is. A line with a placement_uuid is a zone of that read "
+    "replica cluster. master_load_bench/prepare.py generates it from the dump.");
 DEFINE_NON_RUNTIME_int32(replication_factor, 7,
     "Cluster default replication factor for tables that name no tablespace.");
 DEFINE_NON_RUNTIME_string(sql_file, "",
@@ -295,13 +297,15 @@ struct CatalogVersion {
 // One fake tserver: identity, hosted tablet replicas, and heartbeat/report/lease state.
 class HollowTServer {
  public:
-  HollowTServer(int index, uint64_t instance_seqno, CloudInfoPB cloud_info)
+  HollowTServer(int index, uint64_t instance_seqno, CloudInfoPB cloud_info, string placement_uuid)
       : index_(index),
         uuid_(StringPrintf("%032x", index + 1)),
         instance_seqno_(instance_seqno),
-        cloud_info_(std::move(cloud_info)) {}
+        cloud_info_(std::move(cloud_info)),
+        placement_uuid_(std::move(placement_uuid)) {}
 
   const CloudInfoPB& cloud_info() const { return cloud_info_; }
+  const string& placement_uuid() const { return placement_uuid_; }
 
   const string& uuid() const { return uuid_; }
   int index() const { return index_; }
@@ -336,9 +340,16 @@ class HollowTServer {
       const string& tablet_id, const consensus::RaftConfigPB& config,
       uint32_t schema_version = 0, int64_t term = 1) {
     // All replicas receive the same config, so hashing the tablet id picks the same
-    // leader everywhere and the master sees a consistent consensus state.
+    // leader everywhere and the master sees a consistent consensus state. Only a voter can
+    // be the leader: a read replica is an observer.
+    std::vector<const consensus::RaftPeerPB*> voters;
+    for (const auto& peer : config.peers()) {
+      if (peer.member_type() == consensus::PeerMemberType::VOTER) {
+        voters.push_back(&peer);
+      }
+    }
     const auto& leader_uuid =
-        config.peers(std::hash<string>()(tablet_id) % config.peers_size()).permanent_uuid();
+        voters[std::hash<string>()(tablet_id) % voters.size()]->permanent_uuid();
     SetConsensus(tablet_id, config, leader_uuid, term, schema_version);
   }
 
@@ -499,6 +510,9 @@ class HollowTServer {
       addr->set_port(host_port_.port());
       *reg->add_broadcast_addresses() = *addr;
       *reg->mutable_cloud_info() = cloud_info_;
+      if (!placement_uuid_.empty()) {
+        reg->set_placement_uuid(placement_uuid_);
+      }
     }
 
     FillTabletReport(req);
@@ -873,6 +887,7 @@ class HollowTServer {
   const string uuid_;
   const uint64_t instance_seqno_;
   const CloudInfoPB cloud_info_;
+  const string placement_uuid_;  // empty = live cluster
   HostPort host_port_;
 
   // Lock order: mutex_, tablets_lock_, a replica's TabletInfo::mutex. tablets_lock_ guards the
@@ -1492,7 +1507,12 @@ class HollowConsensusService : public consensus::ConsensusServiceIf {
     if (req->type() == consensus::ADD_SERVER && !is_member) {
       auto* peer = config.add_peers();
       *peer = req->server();
-      peer->set_member_type(consensus::PeerMemberType::VOTER);
+      const auto member_type = req->server().member_type();
+      peer->set_member_type(
+          member_type == consensus::PeerMemberType::PRE_OBSERVER ||
+                  member_type == consensus::PeerMemberType::OBSERVER
+              ? consensus::PeerMemberType::OBSERVER
+              : consensus::PeerMemberType::VOTER);
     } else if (req->type() == consensus::REMOVE_SERVER && is_member && server_uuid != ts->uuid()) {
       auto* peers = config.mutable_peers();
       for (int i = 0; i < peers->size(); ++i) {
@@ -1501,6 +1521,19 @@ class HollowConsensusService : public consensus::ConsensusServiceIf {
           break;
         }
       }
+    } else if (req->type() == consensus::ADD_SERVER) {
+      // The answers of a real leader (RaftConsensus::ChangeConfig). The master's task ends with
+      // no retry for each of these codes.
+      RespondError(tserver::TabletServerErrorPB::ADD_CHANGE_CONFIG_ALREADY_PRESENT,
+                   req->tablet_id(), resp, &context);
+      return;
+    } else if (req->type() == consensus::REMOVE_SERVER) {
+      RespondError(
+          server_uuid == ts->uuid()
+              ? tserver::TabletServerErrorPB::LEADER_NEEDS_STEP_DOWN
+              : tserver::TabletServerErrorPB::REMOVE_CHANGE_CONFIG_NOT_PRESENT,
+          req->tablet_id(), resp, &context);
+      return;
     } else {
       context.RespondFailure(STATUS_FORMAT(
           NotSupported, "Hollow leader cannot apply $0", req->ShortDebugString()));
@@ -1536,7 +1569,9 @@ class HollowConsensusService : public consensus::ConsensusServiceIf {
     string new_leader_uuid = req->new_leader_uuid();
     if (new_leader_uuid.empty()) {
       for (const auto& peer : tablet.config.peers()) {
-        if (peer.permanent_uuid() != ts->uuid() && registry_->Find(peer.permanent_uuid())) {
+        if (peer.permanent_uuid() != ts->uuid() &&
+            peer.member_type() == consensus::PeerMemberType::VOTER &&
+            registry_->Find(peer.permanent_uuid())) {
           new_leader_uuid = peer.permanent_uuid();
           break;
         }
@@ -2938,6 +2973,7 @@ struct ZoneSpec {
   string region;
   string zone;
   double share = 0;  // fraction of --num_tservers
+  string placement_uuid;  // read replica cluster of the zone; empty = live cluster
 
   CloudInfoPB cloud_info() const {
     CloudInfoPB cloud_info;
@@ -2965,7 +3001,8 @@ Result<std::vector<ZoneSpec>> ParseTopologyFile(const string& path) {
     string percent;
     fields >> z.cloud >> z.region >> z.zone >> percent;
     SCHECK_FORMAT(fields && !percent.empty(), InvalidArgument,
-                  "$0:$1: expected 'cloud region zone percent'", path, line_no);
+                  "$0:$1: expected 'cloud region zone percent [placement_uuid]'", path, line_no);
+    fields >> z.placement_uuid;
     try {
       z.share = std::stod(percent);
     } catch (const std::exception&) {
@@ -3097,7 +3134,9 @@ class MasterLoadBench {
     }
     for (size_t i = 0; i < topology_.size(); ++i) {
       LOG(INFO) << "Zone " << topology_[i].cloud << "/" << topology_[i].region << "/"
-                << topology_[i].zone << ": " << allocation_[i] << " hollow tservers";
+                << topology_[i].zone << ": " << allocation_[i] << " hollow tservers"
+                << (topology_[i].placement_uuid.empty()
+                        ? "" : ", read replica cluster " + topology_[i].placement_uuid);
     }
     ysqlsh_bin_ = FLAGS_ysqlsh_bin.empty()
         ? JoinPathSegments(DirName(DirName(FLAGS_tserver_bin)), "postgres/bin/ysqlsh")
@@ -3495,14 +3534,15 @@ class MasterLoadBench {
   Status StartHollowTservers() {
     const auto instance_seqno = static_cast<uint64_t>(GetCurrentTimeMicros());
     auto factory = rpc::CreateConnectionContextFactory<rpc::YBInboundConnectionContext>();
-    std::vector<CloudInfoPB> placements;
+    std::vector<const ZoneSpec*> placements;
     for (size_t z = 0; z < topology_.size(); ++z) {
       for (int k = 0; k < allocation_[z]; ++k) {
-        placements.push_back(topology_[z].cloud_info());
+        placements.push_back(&topology_[z]);
       }
     }
     for (int i = 0; i < FLAGS_num_tservers; ++i) {
-      auto ts = std::make_unique<HollowTServer>(i, instance_seqno, placements[i]);
+      auto ts = std::make_unique<HollowTServer>(
+          i, instance_seqno, placements[i]->cloud_info(), placements[i]->placement_uuid);
       Endpoint bound_endpoint;
       RETURN_NOT_OK(messenger_->ListenAddress(factory, Endpoint(), &bound_endpoint));
       ts->SetHostPort(HostPort("127.0.0.1", bound_endpoint.port()));
@@ -4136,16 +4176,30 @@ class MasterLoadBench {
   }
 
   // Default for tables that name no tablespace once the transactions table is pinned: RF spread
-  // over the topology's regions (zone left open), the real tserver's zone excluded.
+  // over the live cluster's regions (zone left open), the real tserver's zone excluded. Each
+  // read replica cluster gets one replica per zone, as production registers it.
   ReplicationInfoPB HollowReplication() const {
     std::vector<std::pair<string, string>> regions;
+    ReplicationInfoPB ri;
     for (const auto& z : topology_) {
+      if (!z.placement_uuid.empty()) {
+        auto& read_replicas = *ri.mutable_read_replicas();
+        auto it = std::find_if(read_replicas.begin(), read_replicas.end(), [&z](const auto& p) {
+          return p.placement_uuid() == z.placement_uuid;
+        });
+        auto* placement = it == read_replicas.end() ? ri.add_read_replicas() : &*it;
+        placement->set_placement_uuid(z.placement_uuid);
+        auto* block = placement->add_placement_blocks();
+        *block->mutable_cloud_info() = z.cloud_info();
+        block->set_min_num_replicas(1);
+        placement->set_num_replicas(placement->placement_blocks_size());
+        continue;
+      }
       if (std::find(regions.begin(), regions.end(), std::make_pair(z.cloud, z.region)) ==
           regions.end()) {
         regions.emplace_back(z.cloud, z.region);
       }
     }
-    ReplicationInfoPB ri;
     auto* live = ri.mutable_live_replicas();
     live->set_num_replicas(FLAGS_replication_factor);
     const int n = narrow_cast<int>(regions.size());
@@ -4231,6 +4285,7 @@ class MasterLoadBench {
   // the SQL files can write it; the load balancer moves it to hollow tservers afterwards.
   Status CreateSequencesDataTable() {
     RETURN_NOT_OK(WaitForYsql());
+    RETURN_NOT_OK(WaitForListenNotifyObjects());
     const auto exit_code = VERIFY_RESULT(Ysqlsh(
         "yugabyte", {"-o", "/dev/null", "-c",
                      "CREATE SEQUENCE mlb_bootstrap_seq; DROP SEQUENCE mlb_bootstrap_seq"}));
@@ -4641,14 +4696,42 @@ class MasterLoadBench {
     return Status::OK();
   }
 
+  // The master creates the yb_system database after the first tserver registers, and that
+  // increments the catalog version of every database: a DDL running at that time fails with a
+  // conflict. The publication is the last object the master creates.
+  Status WaitForListenNotifyObjects() {
+    server::GenericServiceProxy proxy(proxy_cache_.get(), master_addr_);
+    server::GetFlagRequestPB req;
+    server::GetFlagResponsePB resp;
+    rpc::RpcController controller;
+    controller.set_timeout(15s);
+    req.set_flag("ysql_yb_enable_listen_notify");
+    RETURN_NOT_OK(proxy.GetFlag(req, &resp, &controller));
+    if (!resp.valid() || resp.value() != "true") {
+      return Status::OK();
+    }
+    const auto query = Format(
+        "SELECT 1 / count(*) FROM pg_publication WHERE pubname = '$0'",
+        master::kPgYbNotificationsPublicationName);
+    const auto deadline = MonoTime::Now() + MonoDelta::FromSeconds(FLAGS_register_timeout_sec);
+    while (VERIFY_RESULT(Ysqlsh(master::kYbSystemDbName, {"-o", "/dev/null", "-c", query})) != 0) {
+      SCHECK(MonoTime::Now() < deadline, TimedOut, "LISTEN/NOTIFY objects were not created");
+      SleepFor(1s);
+    }
+    LOG(INFO) << "LISTEN/NOTIFY objects are created";
+    return Status::OK();
+  }
+
   // --- snapshot / restore ---------------------------------------------------------------------
 
-  // Fleet settings a resume needs: 'key=value' lines, zones as 'cloud/region/zone=count'.
+  // Fleet settings a resume needs: 'key=value' lines, zones as 'cloud/region/zone=count', or
+  // 'cloud/region/zone/placement_uuid=count' in a read replica cluster.
   string RegistryMeta() const {
     string zones;
     for (size_t i = 0; i < topology_.size(); ++i) {
-      zones += Format("$0/$1/$2=$3\n", topology_[i].cloud, topology_[i].region,
-                      topology_[i].zone, allocation_[i]);
+      const auto& z = topology_[i];
+      zones += Format("$0/$1/$2$3=$4\n", z.cloud, z.region, z.zone,
+                      z.placement_uuid.empty() ? "" : "/" + z.placement_uuid, allocation_[i]);
     }
     return Format("num_tservers=$0\nreplication_factor=$1\nnum_masters=$2\n"
                   "simulated_master_port=$3\n$4",
@@ -4680,9 +4763,11 @@ class MasterLoadBench {
         FLAGS_simulated_master_port = value;
       } else {
         const std::vector<string> parts = strings::Split(key, "/");
-        SCHECK_FORMAT(parts.size() == 3, Corruption, "$0: bad zone '$1'", path, key);
+        SCHECK_FORMAT(parts.size() == 3 || parts.size() == 4, Corruption, "$0: bad zone '$1'",
+                      path, key);
         topology_.push_back(ZoneSpec{
-            .cloud = parts[0], .region = parts[1], .zone = parts[2], .share = 0});
+            .cloud = parts[0], .region = parts[1], .zone = parts[2], .share = 0,
+            .placement_uuid = parts.size() == 4 ? parts[3] : ""});
         allocation_.push_back(value);
       }
     }
@@ -4873,7 +4958,10 @@ class MasterLoadBench {
         values[Format("bench_balancer_$0_applied_total", name)] = count->applied.load();
       }
       for (const auto& ts : registry_.tservers()) {
-        const auto prefix = Format("bench_zone_$0_", ts->cloud_info().placement_zone());
+        // A read replica cluster gets its own row.
+        const auto prefix = Format(
+            "bench_zone_$0$1_", ts->cloud_info().placement_zone(),
+            ts->placement_uuid().empty() ? "" : "/" + ts->placement_uuid());
         values[prefix + "tablets"] += ts->NumTablets();
         values[prefix + "leaders"] += ts->NumLeaders();
       }
